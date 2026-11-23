@@ -94,16 +94,18 @@ class SobelTexture:
             normal, spread = np.interp(y, centres, medians), np.interp(y, centres, spreads)
         return {"normal": normal, "spread": np.maximum(spread, MIN_SPREAD), "bands": len(centres), "px": int(sample.size)}
 
-    def verify(self, frame, sidewalk, focus):
+    def verify(self, frame, sidewalk, focus, extra=None):
         """frame: BGR image; sidewalk, focus: boolean masks. Returns the anomaly mask and the refined masks.
 
-        The focus area and the holes it encloses are scored. Focus pixels, and the reference built from them, use
+        The focus area and the holes it encloses are scored, plus extra (an optional boolean mask, such as the user's
+        forward bounding box from navigation.py); extra pixels are scored like holes and never feed the reference. Focus pixels, and the reference built from them, use
         texture averaged over sidewalk-labelled focus pixels alone, so nothing in a hole reaches them; only hole pixels
         average over the filled area."""
         t0 = time.perf_counter()
         anomaly, reference = np.zeros_like(focus), None
-        x, y, w, h = cv2.boundingRect(focus.astype(np.uint8))
-        if w and h:
+        scored = focus if extra is None else focus | extra
+        x, y, w, h = cv2.boundingRect(scored.astype(np.uint8))
+        if w and h and focus.any():
             margin_x, margin_y = (size // 2 + 1 for size in self.window)  # windows at the focus edge see real pixels
             x0, y0 = max(x - margin_x, 0), max(y - margin_y, 0)
             x1, y1 = min(x + w + margin_x, frame.shape[1]), min(y + h + margin_y, frame.shape[0])
@@ -114,6 +116,8 @@ class SobelTexture:
             reference = self._reference(texture, labelled, y0)
             if reference is not None:
                 area = fill_holes(focus[box])
+                if extra is not None:
+                    area |= extra[box]
                 holes = area & ~labelled
                 if holes.any():  # hole pixels average over the filled area; focus pixels keep their focus-only texture
                     texture[holes] = self._texture(gradient, area)[holes]

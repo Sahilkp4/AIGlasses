@@ -35,7 +35,8 @@ from PIL import Image
 from transformers import SegformerForSemanticSegmentation
 
 from eval_sidewalk import EVAL_H, EVAL_W, gt_mask
-from sidewalk_system import MEAN, MODEL, SIDEWALK, STD, SidewalkNavigator
+from sidewalk_system import B0_MODEL as MODEL  # this eval measured the B0 front end
+from sidewalk_system import MEAN, SIDEWALK, STD, SidewalkNavigator
 
 SRC = "data/dataset_flip"
 OUT = "runs/segformer_input_eval"

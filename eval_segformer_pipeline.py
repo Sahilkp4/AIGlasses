@@ -30,7 +30,7 @@ import torch.nn.functional as F
 from color_difference import ColorDifference
 from eval_sidewalk import gt_mask
 from eval_targets import NOT_CLEAN, TARGETS, load, target_masks
-from sidewalk_system import MODEL_IN, SidewalkNavigator
+from sidewalk_system import B0_MODEL, MODEL_IN, SidewalkNavigator
 from simulate_sidewalk import FPS, NEAR_FIELD, SRC
 from sobel_texture import WINDOW, SobelTexture, fill_holes
 
@@ -154,7 +154,7 @@ def main():
     args = ap.parse_args()
     cv2.setNumThreads(1)  # as eval_color_difference.py, so check times compare with earlier runs
     targets = {k: v for k, v in json.load(open(TARGETS)).items() if not k.startswith("_")}
-    nav = FrontEnd(args.device, SobelTexture(), ColorDifference())
+    nav = FrontEnd(args.device, SobelTexture(), ColorDifference(), model=B0_MODEL, fp16=False)  # measured on B0
     edge_band = np.ones((2 * (WINDOW[1] // 2) + 1, 2 * (WINDOW[0] // 2) + 1), np.uint8)  # one Sobel window
     tallies = {m: Tally(targets) for m in ("current", "new")}
     agree = []

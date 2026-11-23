@@ -86,12 +86,15 @@ class ColorDifference:
         (ma, sa), (mb, sb) = robust_stats(ab[:, :, 0][core]), robust_stats(ab[:, :, 1][core])
         return {"median": (ma, mb), "sigma": (sa, sb), "px": px}
 
-    def verify(self, frame, sidewalk, focus):
-        """frame: BGR image; sidewalk, focus: boolean masks. Returns the colour anomaly mask and its object boxes."""
+    def verify(self, frame, sidewalk, focus, extra=None):
+        """frame: BGR image; sidewalk, focus: boolean masks. Returns the colour anomaly mask and its object boxes.
+        extra (optional boolean mask, such as the user's forward bounding box from navigation.py) is scored too, like
+        the focus holes, and never feeds the reference."""
         t0 = time.perf_counter()
         anomaly, objects, reference = np.zeros_like(focus), [], None
-        x, y, w, h = cv2.boundingRect(focus.astype(np.uint8))
-        if w and h:
+        scored = focus if extra is None else focus | extra
+        x, y, w, h = cv2.boundingRect(scored.astype(np.uint8))
+        if w and h and focus.any():
             margin = self.window // 2 + 1  # windows at the focus edge see real pixels, not a padded border
             x0, y0 = max(x - margin, 0), max(y - margin, 0)
             x1, y1 = min(x + w + margin, frame.shape[1]), min(y + h + margin, frame.shape[0])
@@ -102,6 +105,8 @@ class ColorDifference:
             reference = self._reference(ab, focus[box] & sidewalk[box])
             if reference is not None:
                 area = fill_holes(focus[box])  # holes are scored, but never feed the reference
+                if extra is not None:
+                    area |= extra[box]
                 (ma, mb), (sa, sb) = reference["median"], reference["sigma"]
                 lut_a = (((_LEVELS - ma) / (sa + self.eps)) ** 2).astype(np.float32)
                 lut_b = (((_LEVELS - mb) / (sb + self.eps)) ** 2).astype(np.float32)

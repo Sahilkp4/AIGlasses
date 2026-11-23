@@ -1,4 +1,4 @@
-"""RETIRED (November 8, 2026): replaced in the full model by the median/MAD colour difference check in
+yman4!$"""RETIRED (November 8, 2026): replaced in the full model by the median/MAD colour difference check in
 color_difference.py, which matched its mask accuracy at about 1/20 of the cost (see Test Results/Color Difference Test
 Summary.md). Nothing in the pipeline imports this module; it is kept only so eval_gmm_RETIRED.py can reproduce results.
 
