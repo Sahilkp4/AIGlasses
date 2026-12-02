@@ -1,151 +1,30 @@
-"""Feature tracking: links flagged obstacle blobs across processed frames to confirm or dismiss them.
+"""Feature tracking: links flagged obstacle blobs across frames to confirm real obstacles and dismiss false flags.
 
-The stage after the Sobel texture check and the colour difference check. They flag pixels frame by frame with no memory;
-this stage keeps a sliding window of two processed frames (the tracks from the last frame and the blobs of this one):
+Runs after the Sobel and colour checks, which flag pixels frame by frame with no memory. A real obstacle persists and
+grows as the wearer approaches, while a false flag comes and goes. The tracker keeps the tracks of the last processed
+frame and matches them to this frame's blobs:
 
-  Box geometry, not centres. A blob's centre jumps whenever it merges with neighbouring flags, splits or grows, so
-  no step uses it. How box b moved from box a is measured on its edges: vertically by the change of the bottom edge
-  (where an obstacle meets the ground, the point the cell motion describes), sideways by the gap between the two
-  boxes' horizontal ranges (0 when they overlap). The same measure gives the residual from a predicted box. The
-  outward drift of the side columns is not measured but comes from each cell's straight-walk direction (step 2).
+  1. Boxes: the union of the checks' flags, split into 8-connected blobs of at least MIN_OBJECT_PX, each with a box.
+  2. Motion per grid cell: the frame is split into N_REGIONS rows (REGION_FRACS, bottom up) x N_COLUMNS columns
+     (COLUMN_FRACS). The wearer is assumed to walk straight ahead, so each cell has a fixed straight-walk direction
+     (away from the frame centre at the horizon row HORIZON_FRAC) and a speed voted by its established tracks, bounded
+     per frame to VOTE_BOUND around its default (DEFAULT_BAND_PX until its first vote). Inside a region the move scales
+     with the square of the distance below the focus top, and with the camera frames since the last processed one.
+  3. Match: each track's box is moved by its cell's motion, padded, and matched one-to-one to the current box sharing
+     the most area with it. Moves are measured on box edges (bottom edge down, horizontal-range gap sideways), never on
+     centres. Pairings more than DOWN_ANGLE_DEG from the cell's direction are never formed.
+  4. Outliers: pairs too far from the prediction (OUTLIER_K spreads) or the wrong way (MAX_ANGLE_DEG) are lost; the
+     box starts a new track.
+  5. Confirmation: a track matched in TRACK_FRAMES consecutive frames is a guaranteed obstacle. A track that split into
+     smaller pieces keeps the largest, restarts its streak and does not vote.
+  6. Unmatched tracks: tentative ones are forgotten; guaranteed ones coast with their cell's motion until they leave the
+     frame, land on clean sidewalk, or had stopped growing.
+  7. Size check: a guaranteed track on sidewalk whose box has stopped growing is discarded as a false obstacle.
 
-  0. Straight-walk prior. The wearer is assumed to always walk forward in a straight line, so fixed ground objects
-     move away from the point the wearer walks towards (horizontal centre, horizon row HORIZON_FRAC of the height):
-     down in the centre column, down and outward in the side columns. Each grid cell (step 2) has a straight-walk
-     direction, the direction of its initial default. Any (track, box) pairing whose displacement points more than
-     DOWN_ANGLE_DEG away from the direction of the track's cell is treated as a wrong match or a false feature and
-     discarded before voting and before matching, so the track can pair with a box that does move that way.
-     Displacements shorter than MIN_DIR_PX pass, since their direction is noise. When the wearer walks backwards or
-     sideways nothing matches: the tracks coast or are dropped, and new boxes start new tracks once forward walking
-     resumes.
-  1. Boxes. The union of the Sobel and colour anomaly masks is split into 8-connected blobs; blobs under MIN_OBJECT_PX
-     are dropped, and each kept blob gets a bounding box.
-  2. Motion vote per grid cell (a "band" in the code). Walking forward, fixed ground objects move faster the lower
-     they sit in the image (about with the square of the distance below the horizon), and they drift outward from the
-     point the wearer walks towards, so one motion cannot fit the whole frame. The frame is split into N_REGIONS
-     horizontal regions, sized by REGION_FRACS from the bottom up: region 1 is the bottom 35% of the frame, region 2
-     the next 18%, region 3 the next 9% and region 4 the top 38% (rows 351-540, 254-351, 205-254 and 0-205 at
-     960x540). Each region is split into N_COLUMNS columns, sized by COLUMN_FRACS from the left: 25%, 50% and 25% of
-     the width (x 0-240, 240-720 and 720-960). That gives N_BANDS = 12 grid cells, each with its own motion, outlier
-     spread, direction and default, estimated independently. A box belongs to the cell holding the majority of its
-     area (ties: the lower region); a track's motion comes from the cell of its box in the previous frame. A cell's
-     motion is in pixels per camera frame at its region's bottom edge y_ref; inside the region it is scaled by
-     s(y) = ((y - top) / (y_ref - top))^2 for a bottom row y (top: first row of the focus area, a horizon proxy; s
-     floored at MIN_BAND_SCALE, and 1 for a region wholly above the focus area) and by the frame gap; the column does
-     not change the scale. The voters are the established tracks (seen in at least track_frames consecutive frames,
-     not coasting) whose box was in the cell. Each voter is matched first (step 3) with its cell's default motion as
-     its prediction, and its down move (change of the bottom edge) divided by s(y) and the gap is its vote on the
-     cell's speed; a cell's direction stays its straight-walk direction and is never voted. A vote
-     weighs streak / track_frames, so a box tracked across 6 frames counts double one tracked across 3. A voter votes
-     only when its matched box is in the same cell as its previous box: a box that moved to another cell votes again
-     once it has been in one cell in two frames in a row. A voter the size check (step 7) would discard this frame
-     does not vote, nor one that split (step 5), nor one at or heading past the frame's bottom edge (its old or
-     matched box ending within EDGE_MARGIN_PX of it, or, with EDGE_PREDICTED, its predicted box reaching past it):
-     the box is clipped there, so its measured move is cut short. With at least MIN_PAIRS votes the cell's speed is
-     their weighted median, and the cell's outlier spread for step 4 is the weighted MAD-based spread of their down
-     moves from it. A speed that is not downward is no information. The speed is then bounded around the cell's
-     default speed, held to [1 / VOTE_BOUND, VOTE_BOUND] times it, and the cell's motion becomes its straight-walk
-     direction at that speed, which is also its new default. One wrong vote can then move a cell by at most VOTE_BOUND, which also keeps predictions wide
-     enough to reach the true box, while a true lasting change is followed within a few frames (1.5: a 3x change in
-     about 3). A cell without information uses its default: its last bounded vote, or until its first vote its
-     straight-walk default, set from the first frame's size: default_forward[region] down and
-     default_forward[region] * (x - centre) / (y_ref - horizon) sideways at the cell's column centre x, so the side
-     columns point outward, and lower regions get bigger moves, sideways and down, at smaller angles from straight
-     down (at 960x540: R1 side columns 157 px out and 120 down, 52 degrees; R2 46 out and 11 down, 76 degrees;
-     regions above the horizon straight down). A track's cell motion is then used for its matching, outlier test and
-     coasting alike; a coasting box is re-assigned to a cell every frame.
-  3. Match. Every live track's box is moved by the expected motion and padded by MATCH_PAD_PX + MATCH_PAD_FRAC times
-     the expected displacement (the prediction's uncertainty). A current box sharing at least MIN_OVERLAP of the
-     smaller of the two boxes with the padded prediction is a candidate, so a box that grew or merged around it still
-     matches the box it grew from. Candidates are ranked by shared area in pixels (ties: smaller bottom-edge
-     residual): when a box splits, the largest piece keeps the track, and when several old boxes merge into one, the
-     largest of them keeps it, instead of a small fragment that happens to lie wholly inside. A box that does not
-     overlap the padded prediction by at least MIN_OVERLAP is never a candidate. Matching is one-to-one.
-  4. Outliers. A pair whose residual from the predicted box (bottom edge, horizontal gap) is more than OUTLIER_K
-     spreads (MAD-based, floored), or whose displacement points more than MAX_ANGLE_DEG away from the expected motion,
-     is lost: the old track coasts and the new box starts a new track. Unmatched boxes start new tracks too.
-  5. Confirmation. A track seen in track_frames consecutive processed frames (TRACK_FRAMES = 3) is a guaranteed obstacle
-     and stays one. Splits: when at least MIN_SPLIT_PIECES boxes smaller than a track's box overlap its padded
-     predicted area (the matching test), the flagged area broke into pieces. The track keeps the largest piece, but
-     that piece has other edges than the whole, so its move would look like motion away from the pieces that split
-     off: the track does not vote this frame, its streak restarts at 1 (a guaranteed track stays guaranteed) and its
-     size history restarts with the piece. The other pieces start new tracks.
-  6. Unmatched tracks. A tentative track with no match is forgotten at once (counted as safe when at least SAFE_FRAC
-     of its predicted box is sidewalk-labelled and unflagged, otherwise as dropped); it never coasts. A guaranteed
-     track coasts with the expected motion until its predicted box is entirely outside the frame, and that box stays
-     removed from the refined masks meanwhile. Each frame a coasting track is discarded (forgotten, its box no longer
-     removed) when at least SAFE_FRAC of its expected box is clean sidewalk (sidewalk-labelled, with no Sobel or
-     colour flags) OR when its box height and width both did not grow over its last track_frames matched frames:
-     either the predicted spot shows nothing there, or the object had stopped approaching before it was lost.
-  7. Size check (matched tracks). Walking towards a real obstacle makes its box grow. A guaranteed track whose box
-     height and box width both did not grow at any step over its last track_frames matched frames, and whose matched
-     box is sidewalk-labelled (at least SAFE_FRAC of it), is discarded as a false obstacle: the track is forgotten and
-     its pixels are given back to the refined masks this frame. Growth in either dimension keeps the track, so a
-     false band that widens by merging with flags along its row is kept too.
+Output tracked_anomaly: every kept current blob (tentative or guaranteed) plus the boxes of coasting guaranteed tracks.
 
-Output mask tracked_anomaly: every kept current blob (removed at once, whether tentative or guaranteed) plus the
-predicted boxes of coasting guaranteed tracks. Blobs under MIN_OBJECT_PX are given back to the sidewalk.
-
-Motion is kept per camera frame and scaled by the gap between processed frames, so frames the live loop drops are
-accounted for when process() is given frame indices.
-
-Known limits:
-  - Walking backwards, sideways or turning breaks the straight-walk prior: matches are discarded until the wearer walks
-    forward again. Head sway that shifts the whole image sideways for a step does the same.
-  - A guaranteed obstacle that never leaves the frame (standing still, motion ~ 0) or a false one keeps coasting.
-  - One motion per cell: the outward drift grows with the distance from the frame centre, but every box in a side
-    column gets its cell's drift. The straight-walk defaults assume the wearer walks towards the frame centre at a
-    fixed horizon; turning the head breaks them until the voters re-estimate the cells.
-  - The sideways move follows the bottom edge's middle, so a box that grows or merges to one side appears to move
-    that way by half the growth.
-  - The in-band scale relies on the focus top as the horizon; when the focus area shrinks or breaks up, the top moves
-    and every scale with it.
-  - With MIN_PAIRS 1 a single established box can set the motion for its whole band; if it is a false obstacle that
-    happens to move consistently, every other match in the band is judged against its motion.
-  - Twelve cells split the voters twelve ways: many cells rarely vote and run on their default, and a cell's
-    motion may rest on one or two boxes.
-  - Each cell's last bounded vote is reused until its next one, however old it is. Wrong votes that keep pointing
-    the same way still walk the default by VOTE_BOUND per frame.
-  - The bound also slows the response to a true sudden change (stopping, or a frame-rate change): a region takes
-    about log(change) / log(VOTE_BOUND) frames to follow it.
-  - Without a distance fallback, a box that moves further than its padded prediction (a poor prediction at low frame
-    rates, or a thin box) is not matched: its track is forgotten or coasts, and the box starts a new track.
-  - Obstacles that move on their own (people, bikes) are outliers by design, so they never become guaranteed; their
-    current flags are still removed each frame.
-  - Overlap matching follows a box that grows or merges, but a merged box is one track: two obstacles that merge are
-    tracked as one, and a box that splits keeps its track on the piece overlapping most; the rest start new tracks.
-
-Tuning:
-  TRACK_FRAMES   Consecutive frames before a track is guaranteed (--track-frames); also the streak of a vote of
-                 weight 1.
-  MATCH_PAD_PX, MATCH_PAD_FRAC   Padding of the predicted box for overlap matching: MATCH_PAD_PX plus MATCH_PAD_FRAC
-                 times the expected displacement, on every side.
-  MIN_OVERLAP    Least shared area, as a share of the smaller box, for a match candidate.
-  MIN_SPLIT_PIECES  Smaller boxes in a track's predicted area that mean it split (see step 5).
-  MIN_PAIRS      Votes needed for a voted motion; with fewer the default (the last vote) is used.
-  OUTLIER_K, MIN_SPREAD_PX, REL_SPREAD   Outlier cut-off: OUTLIER_K * max(MAD spread, MIN_SPREAD_PX,
-                 REL_SPREAD * expected displacement) pixels.
-  DOWN_ANGLE_DEG Straight-walk cone: largest angle from the cell's straight-walk direction for any match or vote.
-  HORIZON_FRAC   Horizon row, as a share of the height, for the straight-walk defaults and directions; 264 / 540 is
-                 the median focus top on dataset_flip, which matched the horizon fitted to the ground motion.
-  MAX_ANGLE_DEG, MIN_DIR_PX   Direction test, only applied when both expected and actual motion are at least MIN_DIR_PX.
-  REGION_FRACS   Region heights as shares of the frame, bottom up; N_REGIONS is their number.
-  COLUMN_FRACS   Column widths as shares of the frame, left to right; N_COLUMNS is their number. Each of the
-                 N_BANDS = N_REGIONS x N_COLUMNS grid cells has its own motion, spread and default.
-  MIN_BAND_SCALE Floor on the in-region scale s(y). Without it a track at the focus top divides its displacement by ~0.
-  VOTE_BOUND     Largest factor a region's vote may differ from its default, per frame. 1.5 gave the closest coasting
-                 moves on dataset_flip frames 1-23 (homography truth); smaller steadies more but follows slower.
-  EDGE_MARGIN_PX, EDGE_PREDICTED   Voters at or heading past the frame's bottom edge are left out (see step 2).
-                 Flags often stop a few rows short of the edge, hence the margin.
-  DEFAULT_BAND_PX  Initial forward motion of each region (1-4, bottom up, seeding all its columns), straight down, in pixels per camera frame at
-                 the region's bottom edge (--forward-px); used until the region's first successful vote (and again
-                 after reset()); also its voters' first prediction. 120 and 11 are the median true ground motion at
-                 rows 540 and 351 on dataset_flip frames 3-23 (ground-plane homography), whose frames are about one
-                 walking step apart; regions 3 and 4 lie above the horizon there and hold no sidewalk (2). At a live
-                 30 FPS they should be about 15 times smaller.
-  SAFE_FRAC      Share of a box that must be sidewalk: clean sidewalk for a lost tentative track to count as safe, and
-                 sidewalk-labelled for the size check to discard a non-growing guaranteed track.
-  MAX_TRACKS     Memory guard: beyond this, the oldest coasting tentative tracks are forgotten first.
+The defaults are tuned on dataset_flip (~2 FPS, about one walking step per frame); at a live 30 FPS DEFAULT_BAND_PX
+should be about 15 times smaller. Full design, step rules, tests and limits: Test Results/Feature Tracking Test Summary.md.
 """
 import argparse
 import time
@@ -153,36 +32,40 @@ import time
 import cv2
 import numpy as np
 
-TRACK_FRAMES = 3  # consecutive matched frames before a track is a guaranteed obstacle
-MIN_OBJECT_PX = 50  # flagged blobs smaller than this are dropped (same as the colour check)
-MIN_PAIRS = 1  # votes needed for a voted motion; with fewer the default (last voted) motion is used
-MATCH_PAD_PX = 4.0  # padding of the predicted box for overlap matching, pixels
-MATCH_PAD_FRAC = 0.5  # plus this share of the expected displacement
-MIN_OVERLAP = 0.2  # least shared area, as a share of the smaller box, for an overlap candidate
-MIN_SPLIT_PIECES = 2  # this many smaller boxes in a track's predicted area mean it split: streak reset, no vote
-OUTLIER_K = 3.0  # outlier cut-off in spreads
-MIN_SPREAD_PX = 4.0  # floor on the spread, pixels
-REL_SPREAD = 0.25  # floor on the spread as a share of the expected displacement
-MAX_ANGLE_DEG = 60.0  # pairs further than this from the expected direction are lost
-MIN_DIR_PX = 3.0  # direction is only tested when expected and actual displacement are at least this
-DOWN_ANGLE_DEG = 60.0  # straight-walk prior: matches and votes must point within this of straight down
-REGION_FRACS = (0.35, 0.18, 0.09, 0.38)  # region heights as shares of the frame, bottom up: regions 1, 2, 3, 4
+import model_config as cfg
+
+# Values come from model_config.py (edit them there)
+TRACK_FRAMES = cfg.TRACK_FRAMES  # consecutive matched frames before a track is a guaranteed obstacle
+MIN_OBJECT_PX = cfg.TRACK_MIN_OBJECT_PX  # flagged blobs smaller than this are dropped (same as the colour check)
+BLOB_CONNECTIVITY = cfg.TRACK_BLOB_CONNECTIVITY  # connectivity of flagged blobs
+MIN_PAIRS = cfg.TRACK_MIN_PAIRS  # votes needed for a voted motion; with fewer the default (last voted) motion is used
+MATCH_PAD_PX = cfg.TRACK_MATCH_PAD_PX  # padding of the predicted box for overlap matching, pixels
+MATCH_PAD_FRAC = cfg.TRACK_MATCH_PAD_FRAC  # plus this share of the expected displacement
+MIN_OVERLAP = cfg.TRACK_MIN_OVERLAP  # least shared area, as a share of the smaller box, for an overlap candidate
+MIN_SPLIT_PIECES = cfg.TRACK_MIN_SPLIT_PIECES  # this many smaller boxes in a track's predicted area mean it split: streak reset, no vote
+OUTLIER_K = cfg.TRACK_OUTLIER_K  # outlier cut-off in spreads
+MIN_SPREAD_PX = cfg.TRACK_MIN_SPREAD_PX  # floor on the spread, pixels
+REL_SPREAD = cfg.TRACK_REL_SPREAD  # floor on the spread as a share of the expected displacement
+MAX_ANGLE_DEG = cfg.TRACK_MAX_ANGLE_DEG  # pairs further than this from the expected direction are lost
+MIN_DIR_PX = cfg.TRACK_MIN_DIR_PX  # direction is only tested when expected and actual displacement are at least this
+DOWN_ANGLE_DEG = cfg.TRACK_DOWN_ANGLE_DEG  # straight-walk prior: matches and votes must point within this of straight down
+REGION_FRACS = cfg.TRACK_REGION_FRACS  # region heights as shares of the frame, bottom up: regions 1, 2, 3, 4
 N_REGIONS = len(REGION_FRACS)  # horizontal regions
-COLUMN_FRACS = (0.25, 0.5, 0.25)  # column widths as shares of the frame, left to right
+COLUMN_FRACS = cfg.TRACK_COLUMN_FRACS  # column widths as shares of the frame, left to right
 N_COLUMNS = len(COLUMN_FRACS)
 N_BANDS = N_REGIONS * N_COLUMNS  # grid cells with independent motion; cell = region * N_COLUMNS + column
-MIN_BAND_SCALE = 0.02  # floor on the in-region scale s(y)
-EDGE_MARGIN_PX = 8  # a voter whose box ends this close to the frame's bottom edge does not vote
-EDGE_PREDICTED = True  # nor one whose predicted box (under the region's default) reaches past the bottom edge
-VOTE_BOUND = 1.5  # a region's vote is bounded to [1 / VOTE_BOUND, VOTE_BOUND] times the length of its default
-HORIZON_FRAC = 264 / 540  # straight-walk defaults: horizon row as a share of the height (dataset_flip focus top)
-DEFAULT_BAND_PX = (120.0, 11.0, 2.0, 2.0)  # forward motion of each region (1-4, bottom up) until its first vote,
+MIN_BAND_SCALE = cfg.TRACK_MIN_BAND_SCALE  # floor on the in-region scale s(y)
+EDGE_MARGIN_PX = cfg.TRACK_EDGE_MARGIN_PX  # a voter whose box ends this close to the frame's bottom edge does not vote
+EDGE_PREDICTED = cfg.TRACK_EDGE_PREDICTED  # nor one whose predicted box (under the region's default) reaches past the bottom edge
+VOTE_BOUND = cfg.TRACK_VOTE_BOUND  # a region's vote is bounded to [1 / VOTE_BOUND, VOTE_BOUND] times the length of its default
+HORIZON_FRAC = cfg.TRACK_HORIZON_FRAC  # straight-walk defaults: horizon row as a share of the height (dataset_flip focus top)
+DEFAULT_BAND_PX = cfg.TRACK_DEFAULT_BAND_PX  # forward motion of each region (1-4, bottom up) until its first vote,
 # px per camera frame at the region's bottom edge
-SAFE_FRAC = 0.5  # share of a predicted box that must be clean sidewalk for a lost tentative track to be safe
-MAX_TRACKS = 200  # memory guard on live tracks
+SAFE_FRAC = cfg.TRACK_SAFE_FRAC  # share of a predicted box that must be clean sidewalk for a lost tentative track to be safe
+MAX_TRACKS = cfg.TRACK_MAX_TRACKS  # memory guard on live tracks
 
-TENTATIVE_COLOR = (0, 230, 230)
-GUARANTEED_COLOR = (0, 0, 255)
+TENTATIVE_COLOR = cfg.TENTATIVE_COLOR
+GUARANTEED_COLOR = cfg.GUARANTEED_COLOR
 
 
 def _x_gap(a, b):
@@ -533,7 +416,7 @@ class FeatureTracker:
             self._init_defaults(H, W)
 
         # 1. boxes of the kept blobs
-        n, lab, stats, _ = cv2.connectedComponentsWithStats(flagged.astype(np.uint8), connectivity=8)
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(flagged.astype(np.uint8), connectivity=BLOB_CONNECTIVITY)
         big = 1 + np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= self.min_object_px)
         keep = np.zeros(n, bool)
         keep[big] = True
@@ -668,8 +551,8 @@ def motion_text(result):
 
 
 def add_tracking_args(ap):
-    """Command-line options for feature tracking, shared by sidewalk_system.py and simulate_sidewalk.py."""
-    ap.add_argument("--tracking", action=argparse.BooleanOptionalAction, default=True,
+    """Command-line options for feature tracking, shared by sidewalk_system.py and Evaluation and Overlays/simulate_sidewalk.py."""
+    ap.add_argument("--tracking", action=argparse.BooleanOptionalAction, default=cfg.TRACKING_ENABLED,
                     help="track flagged obstacles across frames (needs --sobel or --color)")
     ap.add_argument("--track-frames", type=int, default=TRACK_FRAMES,
                     help="consecutive frames before a tracked obstacle is guaranteed")

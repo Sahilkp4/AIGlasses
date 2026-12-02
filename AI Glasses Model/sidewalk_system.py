@@ -1,57 +1,35 @@
-"""Sidewalk focus area: segments each frame and marks the largest connected region labelled sidewalk.
+"""Main pipeline: finds the walkable sidewalk in each camera frame, removes hazards from it and plans a route.
 
-Segmentation: nvidia/segformer-b2-finetuned-ade-512-512 (SegFormer-B2 trained on ADE20K by the paper's authors) in
-half precision on a GPU, input 512x512. A pixel is walkable only when SegFormer is confident: the summed softmax of the
-ADE20K_WALKABLE classes (sidewalk, path), computed in fp32 at the model's 1/4 output resolution and bilinearly
-upsampled to the frame, is above MIN_WALK_PROB (0.8; --min-walk-prob). Pixels below it are not sidewalk and never in
-the focus area (confidence gate, adopted 2026-11-22, Test Results/Focus Model Test Summary.md: on dataset_flip walk A
-it raises focus precision from 0.938 to 0.975 and lowers recall from 0.886 to 0.776; the YOLOE expansion recovers part
-of what it drops). --min-walk-prob 0 brings back the margin method: the best walkable logit minus the best other
-logit, bilinearly upsampled and kept where positive (the same decision as argmax at each output cell;
-eval_segformer_input.py). The focus mask itself never includes non-walkable pixels. The checks also score the holes it
-encloses, and learn their references from walkable pixels only; the refined masks are always the focus or sidewalk
-mask minus rejections.
+Per frame (SidewalkNavigator.process):
+  1. Segmentation: SegFormer-B2 (ADE20K, nvidia/segformer-b2-finetuned-ade-512-512) at 512x512, fp16 on a GPU. A pixel
+     is sidewalk only where the summed softmax of the walkable classes (sidewalk, path) is above MIN_WALK_PROB (the
+     confidence gate; --min-walk-prob 0 brings back the margin method, top class walkable). The largest connected
+     sidewalk region is the focus area.
+  2. YOLOE expansion (yoloe_expand.py): recovers sidewalk SegFormer missed; the focus area grows by every match.
+  3. Checks: the Sobel texture check (sobel_texture.py) and the colour difference check (color_difference.py) flag
+     hazards in the focus area, the holes it encloses and, with navigation on, the user's forward box. They learn their
+     references from SegFormer's own sidewalk only, so YOLOE pixels are scored but never teach them.
+  4. Feature tracking (feature_tracking.py) confirms flagged blobs across frames; YOLOE pixels inside confirmed
+     obstacle boxes are then cut (--yoloe-cut).
+  5. Refined masks: the focus and sidewalk masks minus everything rejected. Navigation (navigation.py) routes over
+     sidewalk | focus around confirmed obstacles, towards the --side half.
 
-Why this front end (HoloLens 2 window 1:30-2:30 and dataset_flip walk A, Nov 2026):
-  - ADE20K B2 against the earlier tobiasc/segformer-b0-finetuned-segments-sidewalk (B0_MODEL): dataset_flip focus IoU
-    0.83 vs 0.67; on the HoloLens walkway, which B0 labels road, a route in 18-20% of frames vs 4%.
-  - 512x512 against 912x512 (aspect kept): 912 gains 3.5 IoU points on dataset_flip but nothing on the blurrier
-    HoloLens video, at twice the inference time.
-  - fp16 against fp32: identical dataset_flip IoU, 0.03% of mask pixels differ, inference 124 -> 50 ms (MPS); live at
-    20 FPS 12 Hz and 24% dropped vs 6.5 Hz and 60%. On a CPU fp16 is not faster, so it is only on by default on a GPU.
-  - ADE20K has no cycling-lane class: shared bike lanes are not walkable. The HoloLens results are not scored against
-    labels yet. The pixel-tuned checks were tuned on B0 masks.
---model, --walkable, --model-in and --no-fp16 bring back any earlier front end, e.g. --model tobiasc/segformer-b0-finetuned-segments-sidewalk --no-fp16.
+One JSON line per frame on stdout. Every tunable value is in model_config.py; command-line flags override it for a run.
+--model, --walkable, --model-in and --no-fp16 bring back an earlier front end.
+Test history: Test Results/SegFormer Front End Test Summary.md (model, input size, fp16), Focus Model Test Summary.md
+(confidence gate, YOLOE choice) and YOLOE System Summary.md (the current focus-area system).
 
-YOLOE expansion (yoloe_expand.py, on by default) recovers sidewalk SegFormer missed. YOLOE-v8-S (ultralytics
-yoloe-v8s-seg.pt) is given the focus area's bounding box as a visual prompt and segments every region in the frame that
-matches it; instances with confidence >= yoloe_expand.CONF are kept, in any grid cell. The focus area grows by the
-YOLOE pixels 4-connected to it; the checks and tracking run on that, and the expansion is then rebuilt with this frame's
-confirmed obstacle boxes as barriers (YOLOE pixels reachable only through one are dropped). Every later stage runs on
-the expanded focus area. The sidewalk mask stays SegFormer's: the
-checks learn their references from focus & sidewalk, so YOLOE-added pixels are scored but never feed a reference, while
-navigation may route over them (the "walkable" mask, sidewalk | focus). The --yoloe-* options change or switch off each
-step (add_yoloe_args). YOLOE replaced the SAM 2 expansion (sam_expand_RETIRED.py) after the focus model tests
-(eval_focus_models.py, Test Results/Focus Model Test Summary.md).
-
-The Sobel texture check (sobel_texture.py) and the colour difference check (color_difference.py) are on by default,
-followed by feature tracking (feature_tracking.py), which links their flagged blobs across frames, and navigation
-(navigation.py), which plans a route for the wearer's body to a destination on their side of the street (--side,
-right by default) around confirmed obstacles. With navigation on, the checks also score the user's forward bounding
-box (navigation.user_corridor).
-The earlier GMM colour check is retired (gmm_color_RETIRED.py) and is not used.
-
-  python3 sidewalk_system.py --source walk.mov        # JSON lines on stdout
-  python3 sidewalk_system.py --source 0               # webcam
-  python3 sidewalk_system.py --source walk.mov --show           # show the debug panel
-  python3 sidewalk_system.py --source walk.mov --debug-video panel.mp4
-  python3 sidewalk_system.py --source walk.mov --no-yoloe        # SegFormer focus area without the YOLOE expansion
-  python3 sidewalk_system.py --source walk.mov --no-yoloe --no-sobel --no-color   # segmentation only
-  python3 sidewalk_system.py --source walk.mov --min-walk-prob 0  # margin method instead of the confidence gate
-  python3 sidewalk_system.py --source walk.mov --no-tracking --track-frames 3   # per-frame checks only
-  python3 sidewalk_system.py --source walk.mov --side left       # route towards the left half
-  python3 sidewalk_system.py --source walk.mov --no-navigation   # obstacle detection only
-  python3 sidewalk_system.py --source walk.mov --model tobiasc/segformer-b0-finetuned-segments-sidewalk --no-fp16   # old B0
+  python3 "AI Glasses Model/sidewalk_system.py" --source walk.mov        # JSON lines on stdout
+  python3 "AI Glasses Model/sidewalk_system.py" --source 0               # webcam
+  python3 "AI Glasses Model/sidewalk_system.py" --source walk.mov --show           # show the debug panel
+  python3 "AI Glasses Model/sidewalk_system.py" --source walk.mov --debug-video panel.mp4
+  python3 "AI Glasses Model/sidewalk_system.py" --source walk.mov --no-yoloe        # SegFormer focus area without the YOLOE expansion
+  python3 "AI Glasses Model/sidewalk_system.py" --source walk.mov --no-yoloe --no-sobel --no-color   # segmentation only
+  python3 "AI Glasses Model/sidewalk_system.py" --source walk.mov --min-walk-prob 0  # margin method instead of the confidence gate
+  python3 "AI Glasses Model/sidewalk_system.py" --source walk.mov --no-tracking     # per-frame checks only
+  python3 "AI Glasses Model/sidewalk_system.py" --source walk.mov --side left       # route towards the left half
+  python3 "AI Glasses Model/sidewalk_system.py" --source walk.mov --no-navigation   # obstacle detection only
+  python3 "AI Glasses Model/sidewalk_system.py" --source walk.mov --model tobiasc/segformer-b0-finetuned-segments-sidewalk --no-fp16   # old B0
 """
 import argparse
 import json
@@ -66,19 +44,25 @@ from transformers import SegformerForSemanticSegmentation
 import os
 
 import color_difference
+import model_config as cfg
 import navigation
 import yoloe_expand
+import yoloe_memory
 from color_difference import ColorDifference
 from feature_tracking import add_tracking_args, draw_tracks, tracker
 from sobel_texture import THRESHOLD, WINDOW, SobelTexture, debug_panel
-from yoloe_expand import YoloeExpand, confirmed_box_mask, draw_prompt, grow
+from yoloe_expand import YoloeExpand, confirmed_box_mask, draw_prompt
 
-MODEL = "nvidia/segformer-b2-finetuned-ade-512-512"  # default checkpoint (ADE20K)
-B0_MODEL = "tobiasc/segformer-b0-finetuned-segments-sidewalk"  # the earlier default (sidewalk-semantic), for comparisons
-SIDEWALK = ("flat-sidewalk", "flat-cyclinglane", "flat-parkingdriveway")  # walkable classes of sidewalk-semantic checkpoints
-ADE20K_WALKABLE = ("sidewalk", "path")  # walkable classes of ADE20K checkpoints (the default)
-ROAD = ("road", "flat-road")  # road classes (ADE20K, sidewalk-semantic), for certain_road
-MIN_WALK_PROB = 0.8  # confidence gate: sidewalk only where the walkable classes' summed softmax is above this
+# Values come from model_config.py (edit them there)
+MODEL = cfg.SEG_MODEL  # default checkpoint (ADE20K)
+B0_MODEL = cfg.SEG_B0_MODEL  # the earlier default (sidewalk-semantic), for comparisons
+SIDEWALK = cfg.SEG_WALKABLE_SIDEWALK_SEMANTIC  # walkable classes of sidewalk-semantic checkpoints
+ADE20K_WALKABLE = cfg.SEG_WALKABLE_ADE20K  # walkable classes of ADE20K checkpoints (the default)
+ROAD = cfg.SEG_ROAD_CLASSES  # road classes (ADE20K, sidewalk-semantic), for certain_road
+MIN_WALK_PROB = cfg.SEG_MIN_WALK_PROB  # confidence gate: sidewalk only where the walkable classes' summed softmax is above this
+FOCUS_CONNECTIVITY = cfg.FOCUS_CONNECTIVITY  # connectivity of the largest-region search
+DIR_SOURCE_FPS = cfg.DIR_SOURCE_FPS  # debug-video frame rate for a jpg directory
+VIDEO_FPS_FALLBACK = cfg.VIDEO_FPS_FALLBACK  # debug-video frame rate when the video reports none
 
 
 def walkable_classes(id2label):
@@ -88,12 +72,12 @@ def walkable_classes(id2label):
         if names.issuperset(classes):
             return classes
     raise ValueError("checkpoint has neither the sidewalk-semantic nor the ADE20K walkable classes; pass walkable=")
-MODEL_IN = 512
-MEAN = np.array([0.485, 0.456, 0.406], np.float32)
-STD = np.array([0.229, 0.224, 0.225], np.float32)
+MODEL_IN = cfg.SEG_MODEL_IN
+MEAN = np.array(cfg.SEG_MEAN, np.float32)
+STD = np.array(cfg.SEG_STD, np.float32)
 
 
-LIVE_W = 960  # live frames wider than this are shrunk to it before processing
+LIVE_W = cfg.LIVE_W  # live frames wider than this are shrunk to it before processing
 
 
 def camera_frame(frame):
@@ -116,9 +100,9 @@ def model_in(s):
 
 
 def add_model_in_arg(ap):
-    """--model and --model-in, shared with simulate_sidewalk.py."""
+    """--model and --model-in, shared with Evaluation and Overlays/simulate_sidewalk.py."""
     ap.add_argument("--model", default=MODEL, help=f"SegFormer checkpoint (default {MODEL})")
-    ap.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=None,
+    ap.add_argument("--fp16", action=argparse.BooleanOptionalAction, default=cfg.FP16,
                     help="run SegFormer in half precision (weights and input; the margin is computed in fp32); default: on "
                          "on a GPU (mps, cuda), off on the CPU")
     ap.add_argument("--walkable", nargs="+", help="class names counted as sidewalk (default: SIDEWALK for sidewalk-semantic "
@@ -132,8 +116,8 @@ def add_model_in_arg(ap):
 
 
 def add_color_args(ap):
-    """Command-line options for the colour check, shared with simulate_sidewalk.py."""
-    ap.add_argument("--color", action=argparse.BooleanOptionalAction, default=True,
+    """Command-line options for the colour check, shared with Evaluation and Overlays/simulate_sidewalk.py."""
+    ap.add_argument("--color", action=argparse.BooleanOptionalAction, default=cfg.COLOR_ENABLED,
                     help="run the colour difference check")
     ap.add_argument("--color-window", type=int, default=color_difference.WINDOW, help="colour blur size in pixels, odd")
     ap.add_argument("--color-threshold", type=float, default=color_difference.THRESHOLD,
@@ -146,34 +130,41 @@ def color_check(args):
 
 
 def add_yoloe_args(ap):
-    """Command-line options for the YOLOE expansion, shared with simulate_sidewalk.py and navigation.py."""
-    ap.add_argument("--yoloe", action=argparse.BooleanOptionalAction, default=True,
+    """Command-line options for the YOLOE expansion, shared with Evaluation and Overlays/simulate_sidewalk.py and navigation.py."""
+    ap.add_argument("--yoloe", action=argparse.BooleanOptionalAction, default=cfg.YOLOE_ENABLED,
                     help="expand the focus area with YOLOE (yoloe_expand.py)")
     ap.add_argument("--yoloe-weights", default=yoloe_expand.WEIGHTS,
                     help=f"YOLOE checkpoint (default {yoloe_expand.WEIGHTS}; downloaded on first use)")
     ap.add_argument("--yoloe-conf", type=float, default=yoloe_expand.CONF,
                     help=f"YOLOE instances kept at or above this confidence (default {yoloe_expand.CONF})")
-    ap.add_argument("--yoloe-box", choices=("focus", "inside"), default=yoloe_expand.BOX,
-                    help="visual-prompt box: 'focus' (default) the focus area's bounding rectangle; 'inside' the largest "
-                         "rectangle lying entirely inside it (yoloe_expand.inscribed_box)")
-    ap.add_argument("--yoloe-keep-zone", choices=("cells", "columns", "none"), default=yoloe_expand.KEEP_ZONE or "none",
-                    help="keep YOLOE's mask only in feature-tracking grid cells or columns that already contain focus "
-                         "area (yoloe_expand.focus_zone); none (default): any grid cell")
-    ap.add_argument("--yoloe-cut", choices=yoloe_expand.CUTS + ("none",), default=yoloe_expand.CUT,
-                    help="barrier that cuts YOLOE pixels off the focus area: 'boxes' (default) every pixel in a "
-                         "confirmed obstacle box (needs tracking); 'box-flags' the Sobel / colour flags inside those "
-                         "boxes; 'flags' every Sobel / colour flag (the earlier logic); none: no cut")
     ap.add_argument("--yoloe-imgsz", type=int, default=yoloe_expand.IMGSZ,
                     help=f"YOLOE input size (default {yoloe_expand.IMGSZ})")
+    ap.add_argument("--yoloe-veto-prob", type=float, default=yoloe_expand.VETO_PROB,
+                    help="YOLOE (current box and memory) may not add pixels SegFormer gives a non-walkable class above "
+                         f"this (default {yoloe_expand.VETO_PROB})")
+    ap.add_argument("--yoloe-cut", action=argparse.BooleanOptionalAction, default=cfg.YOLOE_CUT_ENABLED,
+                    help="remove YOLOE pixels inside this frame's confirmed obstacle boxes (needs tracking)")
+    ap.add_argument("--yoloe-memory", action=argparse.BooleanOptionalAction, default=cfg.YOLOE_MEMORY_ENABLED,
+                    help="keep past prompt embeddings and score them with the current one (yoloe_memory.py)")
+    ap.add_argument("--yoloe-memory-size", type=int, default=yoloe_memory.SIZE,
+                    help="sliding window: the last N stored embeddings (frames with no focus area do not update it)")
+    ap.add_argument("--yoloe-memory-gate", action=argparse.BooleanOptionalAction, default=cfg.YOLOE_MEMORY_GATE,
+                    help="store only embeddings whose box covers >= 1%% of the frame and whose own class matched")
+
+
+def memory_check(args):
+    """The YOLOE embedding memory set on the command line, or None."""
+    if not getattr(args, "yoloe_memory", False):
+        return None
+    return yoloe_memory.EmbeddingMemory(args.yoloe_memory_size, args.yoloe_memory_gate)
 
 
 def yoloe_check(args, device=None):
     """The YOLOE expansion set on the command line, or None when it is off. Runs in fp32 (fp16 was slower on MPS)."""
     if not args.yoloe:
         return None
-    return YoloeExpand(args.yoloe_weights, device or args.device, args.yoloe_conf, args.yoloe_box,
-                       None if args.yoloe_keep_zone == "none" else args.yoloe_keep_zone,
-                       None if args.yoloe_cut == "none" else args.yoloe_cut, args.yoloe_imgsz)
+    return YoloeExpand(args.yoloe_weights, device or args.device, args.yoloe_conf, args.yoloe_cut, args.yoloe_imgsz,
+                       memory=memory_check(args), veto_prob=args.yoloe_veto_prob)
 
 
 class SidewalkNavigator:
@@ -240,6 +231,12 @@ class SidewalkNavigator:
         p = torch.softmax(logits.float(), 1)[:, idx].sum(1, keepdim=True)
         return torch.nn.functional.interpolate((p > prob).float(), size=size, mode="nearest")[0, 0] > 0
 
+    def veto_mask(self, prob, size):
+        """Pixels of the last segment() call that SegFormer is confident are not sidewalk: the non-walkable classes'
+        summed softmax > prob. No YOLOE match may add them (yoloe_expand.YoloeExpand.expand)."""
+        with torch.no_grad():
+            return self.class_probs(self._logits, size, self._other_idx, prob).cpu().numpy()
+
     def certain_road(self, logits, size, prob):
         """Pixels whose summed softmax over the ROAD classes is above prob."""
         return self.class_probs(logits, size, self._road_idx, prob)
@@ -256,6 +253,7 @@ class SidewalkNavigator:
         t1 = time.perf_counter()
         with torch.no_grad():
             logits = self.model(pixel_values=x).logits
+            self._logits = logits  # kept for veto_mask
             self.last_input_shape, self.last_logits_shape = tuple(x.shape), tuple(logits.shape)
             if timing is not None:
                 self._sync()
@@ -277,7 +275,7 @@ class SidewalkNavigator:
 
     @staticmethod
     def _largest_region(label):
-        n, lab, stats, _ = cv2.connectedComponentsWithStats(label.astype(np.uint8), connectivity=4)
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(label.astype(np.uint8), connectivity=FOCUS_CONNECTIVITY)
         if n <= 1:
             return np.zeros_like(label)
         return lab == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
@@ -305,7 +303,8 @@ class SidewalkNavigator:
         timing["masks_ms"] = 1000 * (time.perf_counter() - t)
         if self.yoloe:
             t = time.perf_counter()
-            out.update(self.yoloe.expand(frame, focus))  # "focus" becomes the expanded focus area (no cut yet)
+            veto = self.veto_mask(self.yoloe.veto_prob, focus.shape)
+            out.update(self.yoloe.expand(frame, focus, veto))  # "focus" becomes the expanded focus area (no cut yet)
             focus = out["focus"]
             timing["yoloe_ms"] = 1000 * (time.perf_counter() - t)
         if self.sobel:
@@ -325,21 +324,14 @@ class SidewalkNavigator:
             out.update(self.tracker.update(sidewalk, focus, flagged, frame_index))
             timing["tracking_ms"] = 1000 * (time.perf_counter() - t)
         if self.yoloe and self.yoloe.cut:
-            # Obstacle cut: the expansion is rebuilt with a barrier, so YOLOE pixels joined to the focus area only
-            # through it are dropped. "boxes": every pixel in a confirmed obstacle box of this frame (needs tracking);
-            # "box-flags": the Sobel / colour flags inside those boxes; "flags": every flag.
+            # Obstacle cut: YOLOE pixels inside this frame's confirmed obstacle boxes (needs tracking) are removed;
+            # SegFormer's own focus pixels are never cut
             t = time.perf_counter()
-            barrier = None
-            if self.yoloe.cut == "flags":
-                barrier = flagged
-            elif "tracks" in out:
-                barrier = confirmed_box_mask(out["tracks"], focus.shape)
-                if self.yoloe.cut == "box-flags":
-                    barrier &= flagged
+            barrier = confirmed_box_mask(out["tracks"], focus.shape) if "tracks" in out else None
             if barrier is not None and out["yoloe_ran"] and barrier.any():
                 candidate = focus
-                focus = out["focus"] = grow(out["segformer_focus"], out["yoloe_mask"], barrier & candidate)
-                out["yoloe_cut"] = candidate & ~focus  # YOLOE pixels the barrier cut off
+                focus = out["focus"] = out["segformer_focus"] | (out["yoloe_mask"] & ~barrier)
+                out["yoloe_cut"] = candidate & ~focus  # YOLOE pixels inside the boxes
             else:
                 out["yoloe_cut"] = np.zeros_like(focus)
             timing["yoloe_cut_ms"] = 1000 * (time.perf_counter() - t)  # reported every frame
@@ -370,16 +362,16 @@ def main():
     ap.add_argument("--first", type=int, default=1, help="first frame of a jpg directory, 1-based")
     ap.add_argument("--last", type=int, default=0, help="last frame of a jpg directory, inclusive (0: all)")
     ap.add_argument("--device")
-    ap.add_argument("--sobel", action=argparse.BooleanOptionalAction, default=True, help="run the Sobel texture check")
+    ap.add_argument("--sobel", action=argparse.BooleanOptionalAction, default=cfg.SOBEL_ENABLED, help="run the Sobel texture check")
     ap.add_argument("--sobel-window", type=int, nargs=2, default=WINDOW, metavar=("W", "H"), help="sliding-window width and height in pixels, odd")
     ap.add_argument("--sobel-threshold", type=float, default=THRESHOLD, help="spreads above normal texture before a pixel is rejected")
     add_model_in_arg(ap)
     add_color_args(ap)
     add_tracking_args(ap)
     add_yoloe_args(ap)
-    ap.add_argument("--navigation", action=argparse.BooleanOptionalAction, default=True,
+    ap.add_argument("--navigation", action=argparse.BooleanOptionalAction, default=cfg.NAVIGATION_ENABLED,
                     help="plan the route to the destination (needs --sobel or --color and --tracking)")
-    ap.add_argument("--side", choices=("left", "right"), default="right", help="side-of-street flag for navigation")
+    ap.add_argument("--side", choices=("left", "right"), default=cfg.NAV_SIDE, help="side-of-street flag for navigation")
     ap.add_argument("--camera-height", type=float, default=navigation.CAMERA_HEIGHT_M,
                     help="camera height above ground in metres, for the user's 20 in width")
     ap.add_argument("--show", action="store_true", help="show the debug panel live, q quits (needs --sobel or --color)")
@@ -395,10 +387,10 @@ def main():
                             min_walk_prob=args.min_walk_prob)
     writer = None
     is_dir = os.path.isdir(args.source)
-    fps = 2.0  # dataset_flip frames are about one walking step apart (simulate_sidewalk.FPS)
+    fps = DIR_SOURCE_FPS  # dataset_flip frames are about one walking step apart (simulate_sidewalk.FPS)
     if not is_dir:
         cap = cv2.VideoCapture(int(args.source) if args.source.isdigit() else args.source)
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30
+        fps = cap.get(cv2.CAP_PROP_FPS) or VIDEO_FPS_FALLBACK
         cap.release()
     for i, frame in navigation.frames_from(args.source, args.first, args.last):
         frame = camera_frame(frame)

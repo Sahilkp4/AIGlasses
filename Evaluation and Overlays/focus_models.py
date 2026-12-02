@@ -1,6 +1,6 @@
 """Candidate replacements for the SAM 2 expansion (sam_expand_RETIRED.py): models that take the SegFormer focus area as a
-prompt and mark the walkable surface in the frame. Scored against each other in eval_focus_models.py. YOLOE was
-adopted (yoloe_expand.py, which holds YoloeVP; re-exported here).
+prompt and mark the walkable surface in the frame. Scored against each other in eval_focus_models_RETIRED.py (Nov 22). YOLOE was
+adopted (AI Glasses Model/yoloe_expand.py, which holds YoloeVP; re-exported here).
 
 Each model takes what its documentation says it accepts:
 
@@ -19,11 +19,15 @@ Each model takes what its documentation says it accepts:
                   prompts go through the detector (Sam3Processor geometric prompts).
 
 Every run() returns a boolean frame-size mask of what the model calls walkable (before any joining to the focus area)
-plus timing; eval_focus_models.py grows the focus area by it (yoloe_expand.grow).
+plus timing; eval_focus_models_RETIRED.py grew the focus area by it (4-connected growth, since removed).
+The full pipeline uses YOLOE through yoloe_expand.YoloeExpand (box prompts only); YoloeVP's mask prompts were
+removed on 2026-11-27, so the comparison scripts no longer run.
 
 EfficientSAM3 needs Python >= 3.12 and its repository installed (pip install -e efficientsam3 --no-deps, plus timm,
 ftfy, regex, iopath, omegaconf); this machine's system Python is 3.9, so the eval runs in a separate 3.12 venv.
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), _os.pardir, "AI Glasses Model"))  # the model's modules (sidewalk_system, yoloe_expand, ...)
 import os
 import time
 
@@ -32,7 +36,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from yoloe_expand import YoloeVP  # noqa: F401  (YOLOE lives in yoloe_expand.py, used by the full pipeline)
+from yoloe_expand import YoloeVP  # noqa: F401  (YOLOE lives in AI Glasses Model/yoloe_expand.py, used by the full pipeline)
 
 DINO_MODEL = "vit_small_patch16_dinov3.lvd1689m"
 DINO_IN = (960, 544)  # DINOv3 input (width, height): 60 x 34 patches of 16 px for a 960x540 frame

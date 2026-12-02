@@ -1,5 +1,5 @@
-yman4!$"""RETIRED (November 8, 2026): replaced in the full model by the median/MAD colour difference check in
-color_difference.py, which matched its mask accuracy at about 1/20 of the cost (see Test Results/Color Difference Test
+"""RETIRED (November 8, 2026): replaced in the full model by the median/MAD colour difference check in
+AI Glasses Model/color_difference.py, which matched its mask accuracy at about 1/20 of the cost (see Test Results/Color Difference Test
 Summary.md). Nothing in the pipeline imports this module; it is kept only so eval_gmm_RETIRED.py can reproduce results.
 
 GMM colour check: flags focus-area pixels whose Lab a, b colour fits none of the frame's normal sidewalk colours.
@@ -16,6 +16,8 @@ Tuning:
   MIN_WEIGHT     An object larger than this share of the sample can become a component of its own and count as normal.
   MIN_OBJECT_PX  Smaller flagged blobs are dropped.
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), _os.pardir, "AI Glasses Model"))  # the model's modules (sidewalk_system, yoloe_expand, ...)
 import time
 
 import cv2

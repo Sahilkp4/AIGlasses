@@ -3,6 +3,8 @@
 Targets are in gmm_targets.json (named after the first stage they were outlined for, the retired GMM check): polygons at
 960x540 for the cone, pothole, bike racks and a manhole cover.
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), _os.pardir, "AI Glasses Model"))  # the model's modules (sidewalk_system, yoloe_expand, ...)
 import cv2
 import numpy as np
 

@@ -1,4 +1,4 @@
-"""RETIRED 2026-11-22 with the SAM 2 expansion (sam_expand_RETIRED.py), replaced by YOLOE (yoloe_expand.py). Runs the
+"""RETIRED 2026-11-22 with the SAM 2 expansion (sam_expand_RETIRED.py), replaced by YOLOE (AI Glasses Model/yoloe_expand.py). Runs the
 margin front end (min_walk_prob=None) as it did, to reproduce Test Results/SAM Prompt Test Summary_RETIRED.md.
 
 SAM 2 prompt variants on dataset_flip walk A: which way of prompting SAM 2 labels walkable pixels best.
@@ -44,9 +44,11 @@ Step 0 (class statistics, in the summary): SegFormer's top class on labelled sid
 off label, and on unlabelled pixels whose runner-up class is walkable. Class sets chosen from these statistics are
 scored on the same frames; the two halves are reported separately to show how stable a gain is.
 
-  python3 eval_sam_prompts_RETIRED.py --limit 20        # smoke test (also checks the cached path against SamExpand.expand)
-  python3 eval_sam_prompts_RETIRED.py            # walk A, frames 1-600
+  python3 "Evaluation and Overlays/eval_sam_prompts_RETIRED.py" --limit 20        # smoke test (also checks the cached path against SamExpand.expand)
+  python3 "Evaluation and Overlays/eval_sam_prompts_RETIRED.py"            # walk A, frames 1-600
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), _os.pardir, "AI Glasses Model"))  # the model's modules (sidewalk_system, yoloe_expand, ...)
 import argparse
 import csv
 import glob

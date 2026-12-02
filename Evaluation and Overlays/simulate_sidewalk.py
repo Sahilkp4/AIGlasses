@@ -13,12 +13,12 @@ The prediction scored is the focus area after the Sobel and colour difference ch
 are on by default (--no-tracking scores the checks alone). Also:
 focus-area coverage of the near-field sidewalk, latency per pipeline stage, CPU time, peak memory and drops.
 
-  python3 simulate_sidewalk.py --limit 60      # smoke test
-  python3 simulate_sidewalk.py --video         # full run with overlay videos
-  python3 simulate_sidewalk.py --walks A --video   # originals only: walk B just mirrors them
-  python3 simulate_sidewalk.py --walks A --no-color --out runs/sidewalk_sobel   # score the Sobel-refined focus area
-  python3 simulate_sidewalk.py --walks A --no-sobel --out runs/sidewalk_color   # score the colour-refined focus area
-  python3 simulate_sidewalk.py --walks A --no-sobel --no-color --out runs/sidewalk_focus   # score the plain focus area
+  python3 "Evaluation and Overlays/simulate_sidewalk.py" --limit 60      # smoke test
+  python3 "Evaluation and Overlays/simulate_sidewalk.py" --video         # full run with overlay videos
+  python3 "Evaluation and Overlays/simulate_sidewalk.py" --walks A --video   # originals only: walk B just mirrors them
+  python3 "Evaluation and Overlays/simulate_sidewalk.py" --walks A --no-color --out runs/sidewalk_sobel   # score the Sobel-refined focus area
+  python3 "Evaluation and Overlays/simulate_sidewalk.py" --walks A --no-sobel --out runs/sidewalk_color   # score the colour-refined focus area
+  python3 "Evaluation and Overlays/simulate_sidewalk.py" --walks A --no-sobel --no-color --out runs/sidewalk_focus   # score the plain focus area
 
 Video source (--source, e.g. the HoloLens 2 recording): a window of an unlabelled video (--start, --end, as seconds or
 m:ss) is replayed as one live walk, at the video's own frame rate. The video's frame slots are the camera timeline;
@@ -30,15 +30,17 @@ tuned per camera frame at FPS on dataset_flip, is scaled to the video's rate unl
 the summary keeps latency, drops, stage timing and route status, and the overlay has no labelled outline. The overlay
 has one video frame per slot, so it plays smoothly at the video's rate while showing the result that was live.
 
-  python3 simulate_sidewalk.py --source data/MicrosoftHolo2/rgb.mp4 --start 1:30 --end 2:30 --video \
+  python3 "Evaluation and Overlays/simulate_sidewalk.py" --source data/MicrosoftHolo2/rgb.mp4 --start 1:30 --end 2:30 --video \
       --out runs/holo2_0130_0230_live
 
 The overlay video colours SegFormer's regions (focus area, other sidewalk, holes in the focus area), each check's
 rejections and their combinations, split by sidewalk versus hole, and outlines the labelled sidewalk; see the legend.
 With tracking on it also draws that frame's tracked boxes: yellow tentative, red guaranteed, labelled id:streak.
-With navigation on (the default, --side right) it also draws the planned route (navigation.py): the padding band
+With navigation on (the default, --side right) it also draws the planned route (AI Glasses Model/navigation.py): the padding band
 (PATH_WIDTH_FACTOR user widths) swept along it, the route line and the destination, with the route status in the header.
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), _os.pardir, "AI Glasses Model"))  # the model's modules (sidewalk_system, yoloe_expand, ...)
 import argparse
 import csv
 import glob
@@ -78,7 +80,7 @@ RSS_UNIT = 2 ** 20 if sys.platform == "darwin" else 2 ** 10  # ru_maxrss is byte
 FOCUS_COLOR = (0, 200, 0)  # focus area, kept by every check
 OTHER_SIDEWALK_COLOR = (170, 170, 0)  # SegFormer sidewalk outside the focus area
 HOLE_COLOR = (230, 110, 0)  # not sidewalk, enclosed by the focus area, not rejected
-YOLOE_CUT_COLOR = (40, 90, 170)  # brown wash (blended); YOLOE pixels cut off by confirmed obstacle boxes (--yoloe-cut)
+YOLOE_CUT_COLOR = (40, 90, 170)  # brown wash (blended); YOLOE pixels inside confirmed obstacle boxes (--yoloe-cut)
 YOLOE_ADDED_COLOR = (255, 255, 255)  # white wash (blended); added to the focus area by YOLOE (not SegFormer sidewalk), not rejected
 SOBEL_COLOR = (255, 0, 255)  # rejected on sidewalk by Sobel only
 COLOR_COLOR = (0, 255, 255)  # rejected on sidewalk by the colour check only
@@ -203,8 +205,11 @@ def load_video(path, start, end, step=1, full_res=False):
     last = n if end is None else min(n, int(round(end * vfps)))
     if first >= last:
         raise SystemExit(f"empty window: frames {first}-{last} of {n} ({vfps:g} fps)")
+    vw, vh = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     if full_res:
-        FRAME_W, FRAME_H = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        FRAME_W, FRAME_H = vw, vh
+    elif vw and vh:  # camera_frame's size for this video, so a non-16:9 camera (e.g. Aria 4:3) is not stretched
+        FRAME_W, FRAME_H = camera_frame(np.zeros((vh, vw, 1), np.uint8)).shape[1::-1]
     est_gb = (last - first) / step * FRAME_W * FRAME_H * 3 / 1e9
     if est_gb > 4:
         print(f"  warning: preloading about {est_gb:.1f} GB of frames; shorten the window or raise --step")
@@ -306,13 +311,14 @@ def overlay_classes(sidewalk, focus, sobel, color, segformer_focus=None):
             (both & hole, HOLE_BOTH_COLOR, False)]
 
 
-def render(frames, slots, n_slots, gts, results, fps, path, walk, color_name, t0=None):
+def render(frames, slots, n_slots, gts, results, fps, path, walk, color_name, t0=None, grid=False):
     """What the wearer's display would show, at real speed: one video frame per camera slot (fps), each the newest
     camera frame that had arrived, with the newest result that had finished before the next slot (lag and drops
     show). The overlay: SegFormer regions, Sobel and colour rejections and their combinations, split by whether they
     fall on sidewalk or in a hole of the focus area, and the outline of the labelled sidewalk (gts None: no labels, no
     outline). With one slot per frame (dataset_flip) this is one video frame per camera frame. t0, for a video source,
-    is the video time of the first slot, shown in the header."""
+    is the video time of the first slot, shown in the header. grid: also draw the feature-tracking grid (thin grey
+    lines, each cell labelled with its name and this frame's motion, render_tracking.draw_band_lines)."""
     arrive = np.asarray(slots, float) / fps
     has_sobel, has_color = "rejected" in results[0], "color_rejected" in results[0]
     items = [("focus area, kept", FOCUS_COLOR), ("SegFormer sidewalk outside focus", OTHER_SIDEWALK_COLOR),
@@ -339,6 +345,8 @@ def render(frames, slots, n_slots, gts, results, fps, path, walk, color_name, t0
     if "tracks" in results[0]:
         items += [("tracked box, tentative (id:streak)", TENTATIVE_COLOR),
                   ("tracked box, guaranteed (id:streak)", GUARANTEED_COLOR)]
+    if grid:
+        items.append(("tracking grid: cell R1-R4 x L/C/R, motion (v vote, l last vote, d default)", (150, 150, 150)))
     has_nav = "navigation" in results[0]
     if has_nav:
         items += [("route line", navigation.LINE_COLOR),
@@ -372,6 +380,9 @@ def render(frames, slots, n_slots, gts, results, fps, path, walk, color_name, t0
             for mask, c, blended in classes:
                 if not blended:
                     out[mask] = c
+            if grid:
+                from render_tracking import draw_band_lines
+                draw_band_lines(out, r if "motion" in r else None)
             if has_yoloe:
                 draw_prompt(out, r)
             age = 1000 * (max(r["end"], j / fps) - arrive[r["frame"]])
@@ -429,7 +440,8 @@ def stage_summary(results):
                 "share_pct": round(100 * float(v.mean()) / float(lat.mean()), 1)} for k, v in rows.items()}
 
 
-def evaluate_walk(name, frames, slots, n_slots, gts, results, fps, device, video, out, color_name="colour", t0=None):
+def evaluate_walk(name, frames, slots, n_slots, gts, results, fps, device, video, out, color_name="colour", t0=None,
+                  grid=False):
     """Scores and summarises one walk; camera frame i arrived at slots[i] / fps, and the walk lasted n_slots / fps.
     gts None (an unlabelled video source): no IoU, baseline or coverage; latency, drops, stage timing and route
     status only. t0: video time of the first slot, for the overlay and the CSV."""
@@ -489,7 +501,7 @@ def evaluate_walk(name, frames, slots, n_slots, gts, results, fps, device, video
 
     if video:
         print("  rendering overlay video...")
-        render(frames, slots, n_slots, gts, results, fps, f"{out}/overlay_walk{name}.mp4", name, color_name, t0)
+        render(frames, slots, n_slots, gts, results, fps, f"{out}/overlay_walk{name}.mp4", name, color_name, t0, grid)
 
     lat = np.array([r["latency_ms"] for r in results])
     ages = np.array([1000 * (r["end"] - arrive[r["frame"]]) for r in results])  # capture -> result available
@@ -538,6 +550,7 @@ def main():
     ap.add_argument("--name", help="video source: walk name in the header and file names (default: its folder)")
     ap.add_argument("--limit", type=int, default=0, help="frames per walk")
     ap.add_argument("--video", action="store_true")
+    ap.add_argument("--grid", action="store_true", help="--video: also draw the feature-tracking grid and each cell's motion")
     ap.add_argument("--walks", default="AB", help="walks to run: A (frames 1-600), B (mirrored 601-1200) or AB")
     ap.add_argument("--out", default=OUT, help="output directory")
     ap.add_argument("--sobel", action=argparse.BooleanOptionalAction, default=True, help="run the Sobel texture check")
@@ -548,7 +561,7 @@ def main():
     add_tracking_args(ap)
     add_yoloe_args(ap)
     ap.add_argument("--navigation", action=argparse.BooleanOptionalAction, default=True,
-                    help="plan the route (navigation.py) and draw it on the overlay (needs tracking)")
+                    help="plan the route (AI Glasses Model/navigation.py) and draw it on the overlay (needs tracking)")
     ap.add_argument("--side", choices=("left", "right"), default="right", help="side-of-street flag for navigation")
     ap.add_argument("--camera-height", type=float, default=navigation.CAMERA_HEIGHT_M,
                     help="camera height above ground in metres, for the user's 20 in width")
@@ -614,12 +627,14 @@ def main():
             nav.process(img)
         if nav.tracker:  # each walk is a fresh session; warmup frames must not leave tracks behind
             nav.tracker.reset()
+        if nav.yoloe and nav.yoloe.memory:  # nor stored YOLOE embeddings
+            nav.yoloe.memory.reset()
         print(f"  playing {n_slots / fps:.1f}s at {fps:g} FPS on {args.device}...")
         cpu0 = time.process_time()
         results = run_live(nav, frames, slots, fps, n_slots)
         cpu_ms = 1000 * (time.process_time() - cpu0)  # all threads of this process, including idle waits' overhead
         s, rows = evaluate_walk(name, frames, slots, n_slots, gts, results, fps, args.device, args.video, args.out,
-                                color_name, walk_t0)
+                                color_name, walk_t0, args.grid)
         if args.source:
             s["encoder_repeats_left_out"] = repeats
         s["cpu"] = {"ms_per_processed_frame": round(cpu_ms / len(results), 1),
@@ -639,9 +654,9 @@ def main():
                "segformer_logits_shape": list(nav.last_logits_shape), "frame_size": [FRAME_W, FRAME_H],
                "model_in": args.model_in if args.model_in == "frame" else list(args.model_in),
                "min_walk_prob": nav.min_walk_prob,
-               "yoloe": {"weights": args.yoloe_weights, "conf": args.yoloe_conf, "box": args.yoloe_box,
-                         "keep_zone": args.yoloe_keep_zone, "cut": args.yoloe_cut,
-                         "imgsz": args.yoloe_imgsz}
+               "yoloe": {"weights": args.yoloe_weights, "conf": args.yoloe_conf, "cut": args.yoloe_cut,
+                         "imgsz": args.yoloe_imgsz,
+                         "memory": nav.yoloe.memory.describe() if nav.yoloe.memory else None}
                if args.yoloe else None, "walks": summaries}
     json.dump(summary, open(f"{args.out}/summary.json", "w"), indent=2)
 

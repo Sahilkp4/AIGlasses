@@ -1,6 +1,6 @@
-"""RETIRED 2026-11-22: replaced by the YOLOE expansion (yoloe_expand.py) after the focus model tests (Test
-Results/Focus Model Test Summary.md). Not used by sidewalk_system.py; kept to reproduce past results
-(eval_sam_prompts_RETIRED.py, eval_focus_models.py --models sam2). The description below is the logic as it was.
+"""RETIRED 2026-11-22: replaced by the YOLOE expansion (AI Glasses Model/yoloe_expand.py) after the focus model tests (Test
+Results/Focus Model Test Summary.md). Not used by AI Glasses Model/sidewalk_system.py; kept to reproduce past results
+(eval_sam_prompts_RETIRED.py, eval_focus_models_RETIRED.py --models sam2). The description below is the logic as it was.
 
 SAM 2 expansion of the focus area: SAM 2 recovers sidewalk SegFormer missed, and the focus area grows by what SAM
 marks as the same surface, unless a Sobel or colour flag cuts it off.
@@ -46,6 +46,8 @@ walkable_polygon() builds the polygon around the confident walkable pixels minus
 sidewalk, and expand() passes it as SAM's mask prompt (input_masks at SAM's 256x256 mask size, +MASK_LOGIT inside,
 -MASK_LOGIT outside). embed() lets several prompts share one image-encoder run.
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), _os.pardir, "AI Glasses Model"))  # the model's modules (sidewalk_system, yoloe_expand, ...)
 import cv2
 import numpy as np
 import torch

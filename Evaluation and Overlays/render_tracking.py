@@ -7,18 +7,18 @@ the previous frame (left) and the current frame (right) side by side.
          the predicted centre under the voted motion; the voted motion as cyan arrows down the left edge (expected
          displacement at that row); and the tracks after this frame
 
-  python3 render_tracking.py                      # frames 1-23 -> runs/tracking_review/
+  python3 "Evaluation and Overlays/render_tracking.py"                      # frames 1-23 -> runs/tracking_review/
 Writes frame_NNNN.png per frame plus review_F-L.mp4 (H.264, QuickTime) and review_F-L.webm (VP8, plays in VS Code and
 browsers, which lack H.264). Videos run at VIDEO_FPS with each review frame held for 1 / --fps seconds, since some
 players mishandle a 1 FPS stream.
-  python3 render_tracking.py --first 1 --last 60
-  python3 render_tracking.py --angles 60 105      # side by side: current frame under each DOWN_ANGLE_DEG
+  python3 "Evaluation and Overlays/render_tracking.py" --first 1 --last 60
+  python3 "Evaluation and Overlays/render_tracking.py" --angles 60 105      # side by side: current frame under each DOWN_ANGLE_DEG
                                                   # -> runs/tracking_review_angles/
-  python3 render_tracking.py --arrows             # previous boxes with an arrow to the box each matched
+  python3 "Evaluation and Overlays/render_tracking.py" --arrows             # previous boxes with an arrow to the box each matched
                                                   # -> runs/tracking_arrows/
-  python3 render_tracking.py --current --last 600 --fps 2   # only this frame's tracked boxes, at the camera rate
+  python3 "Evaluation and Overlays/render_tracking.py" --current --last 600 --fps 2   # only this frame's tracked boxes, at the camera rate
                                                   # -> runs/tracking_current/ (JPEG stills)
-  python3 render_tracking.py --status             # every tracked box by status, coasting and discarded included
+  python3 "Evaluation and Overlays/render_tracking.py" --status             # every tracked box by status, coasting and discarded included
                                                   # -> runs/tracking_status/ (JPEG stills)
 
 --arrows view: left is the previous frame with its boxes (white, dashed if coasting). Right is the current frame with
@@ -29,6 +29,8 @@ is where the tracker predicted each paired box would be.
 A previous box with no pair gets a grey cross: tentative ones are forgotten, guaranteed ones coast (dashed next frame).
 Orange boxes are guaranteed obstacles discarded by the size check (no growth over their last 3 frames, on sidewalk).
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), _os.pardir, "AI Glasses Model"))  # the model's modules (sidewalk_system, yoloe_expand, ...)
 import argparse
 import glob
 import os

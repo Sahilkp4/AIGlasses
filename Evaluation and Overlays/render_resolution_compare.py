@@ -2,7 +2,7 @@
 the video's full resolution (--full-res). Both overlays have one video frame per camera slot, so frame j of each is the
 same moment. Each side is scaled to the larger height and topped with a title bar holding its run summary.
 
-  python3 render_resolution_compare.py runs/holo2_0130_0230_live runs/holo2_0130_0230_fullres \
+  python3 "Evaluation and Overlays/render_resolution_compare.py" runs/holo2_0130_0230_live runs/holo2_0130_0230_fullres \
       --labels "current: 960x540 frames" "full resolution: 1280x720 frames" \
       --out runs/holo2_0130_0230_resolution_compare.mp4
 """

@@ -1,6 +1,6 @@
 """Test how stage 0 and stage 1 (frame shrink, colour order, input size, post-processing) affect SegFormer's sidewalk mask.
 
-Each variant changes one design detail of the current pipeline (sidewalk_system.py) and keeps the rest:
+Each variant changes one design detail of the current pipeline (AI Glasses Model/sidewalk_system.py) and keeps the rest:
   current       4K -> 960x540 INTER_AREA (main()) -> 512x512 INTER_LINEAR, RGB, fp32; argmax at 1/4 res, nearest upsample
   resize chain  other ways of getting from the 4K frame to 512x512 (direct, area, PIL bilinear as in the HF processor,
                 and libjpeg's 1/4 DCT decode that the earlier evals and simulate_sidewalk.py fed the model)
@@ -17,9 +17,11 @@ Scores on walk A (frames 1-600) against the labels (eval_sidewalk.gt_mask, 960x5
   focus_vs_current  share of pixels where the focus area differs from the current pipeline's
   frames +/-        frames whose focus IoU rose / fell by more than 0.01 against current
 
-  python3 eval_segformer_input.py                 # accuracy, all variants (about 10 min on MPS)
-  python3 eval_segformer_input.py --timing        # latency per stage, MPS and CPU
+  python3 "Evaluation and Overlays/eval_segformer_input.py"                 # accuracy, all variants (about 10 min on MPS)
+  python3 "Evaluation and Overlays/eval_segformer_input.py" --timing        # latency per stage, MPS and CPU
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), _os.pardir, "AI Glasses Model"))  # the model's modules (sidewalk_system, yoloe_expand, ...)
 import argparse
 import copy
 import csv

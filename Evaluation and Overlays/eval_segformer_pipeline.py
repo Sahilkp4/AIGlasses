@@ -1,8 +1,8 @@
 """Effect of a new SegFormer front end on the whole model: focus area, Sobel texture check and colour difference check.
 
-Two front ends, the same model weights and the same check settings (the defaults in sobel_texture.py and
-color_difference.py), run on the same frames:
-  current  512x512 square input, argmax at 1/4 resolution, nearest upsample (sidewalk_system.py before the margin change)
+Two front ends, the same model weights and the same check settings (the defaults in AI Glasses Model/sobel_texture.py and
+AI Glasses Model/color_difference.py), run on the same frames:
+  current  512x512 square input, argmax at 1/4 resolution, nearest upsample (AI Glasses Model/sidewalk_system.py before the margin change)
   new      672x384 input (keeps 16:9), margin post-processing: max sidewalk logit minus max other logit at 1/4
            resolution, bilinear upsample of that one channel, > 0 (see eval_segformer_input.py)
 
@@ -14,9 +14,11 @@ Scores, walk A (frames 1-600), labels from eval_sidewalk.gt_mask, frames from ev
                    catch of each hand-outlined target inside the checked area and its *_seen share, stage time,
                    frames with no reference
 
-  python3 eval_segformer_pipeline.py
-  python3 eval_segformer_pipeline.py --limit 60      # smoke test
+  python3 "Evaluation and Overlays/eval_segformer_pipeline.py"
+  python3 "Evaluation and Overlays/eval_segformer_pipeline.py" --limit 60      # smoke test
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), _os.pardir, "AI Glasses Model"))  # the model's modules (sidewalk_system, yoloe_expand, ...)
 import argparse
 import json
 import os
@@ -41,7 +43,7 @@ NEW_IN = (672, 384)  # width, height
 class FrontEnd(SidewalkNavigator):
     """SidewalkNavigator whose segment() can run either front end and returns the boolean sidewalk mask process() uses.
       "current"  the front end before the margin change: 512x512 input, argmax at 1/4 resolution, nearest upsample
-      "new"      the margin method of sidewalk_system.py, at input size NEW_IN (512x512 is sidewalk_system.py as is)"""
+      "new"      the margin method of AI Glasses Model/sidewalk_system.py, at input size NEW_IN (512x512 is AI Glasses Model/sidewalk_system.py as is)"""
 
     mode = "current"
 

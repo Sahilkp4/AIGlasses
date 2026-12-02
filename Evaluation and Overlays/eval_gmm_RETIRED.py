@@ -1,5 +1,5 @@
 """RETIRED with the GMM colour check (November 8, 2026); kept only to reproduce the GMM results. The live colour check
-is color_difference.py, evaluated by eval_color_difference.py.
+is AI Glasses Model/color_difference.py, evaluated by eval_color_difference.py.
 
 Sweep the GMM colour check over window and threshold on walk A, scored against hand-outlined targets.
 
@@ -12,6 +12,8 @@ SegFormer runs once per frame; only the colour check is repeated. Scores:
   python3 eval_gmm.py
   python3 eval_gmm.py --windows 9 --thresholds 4 --per-frame
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), _os.pardir, "AI Glasses Model"))  # the model's modules (sidewalk_system, yoloe_expand, ...)
 import argparse
 import csv
 import json

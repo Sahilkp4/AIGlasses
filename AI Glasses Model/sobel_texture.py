@@ -1,40 +1,44 @@
-"""Sobel texture check: flags focus-area pixels whose edge strength is above the normal sidewalk texture for their row.
+"""Sobel texture check: flags focus-area pixels whose edge strength is above the normal sidewalk texture for their row
+(potholes, cracks, manhole rims).
 
-A second stage after segmentation, not a replacement. The reference is learned per frame from the focus area itself,
-so it needs no labels and no state between frames. Input masks are never changed: rejected pixels only leave the
-separate refined masks. Holes in the focus area (non-sidewalk regions it fully encloses) are scored too, so objects
-SegFormer cut out can still be flagged, but only sidewalk-labelled pixels feed the reference.
+Runs after segmentation, alongside the colour check. The reference is learned per frame from the focus area itself, so
+it needs no labels and no state between frames:
+  - Sobel gradient of log brightness, so dark ground is not scored lower for being dark.
+  - Texture: the gradient averaged over a wide, short window (WINDOW), over focus pixels only, so kerbs and cars do
+    not leak into windows at the focus edge.
+  - Normal texture: a smooth curve over image rows, fitted to row-band medians from deep inside the sidewalk-labelled
+    focus area. It follows the change with distance, but a fault running across the path cannot set its own row's
+    normal.
+  - A pixel more than THRESHOLD spreads above normal for its row is flagged; smoother than normal is never flagged.
 
-Sobel runs on log brightness, so dark ground is not scored lower for being dark. Texture is averaged over focus pixels
-only, so kerbs and cars do not leak into windows at the focus edge. Normal texture is a smooth curve over image rows:
-it follows the change with distance, but a fault running across the path cannot set its own row's normal. Only texture
-stronger than normal is flagged.
-
-Tuning:
-  WINDOW     Wide and short, because perspective flattens ground features. Fits cracks across the path and may dilute
-             cracks running along it, which are untested. Sized for 960x540 frames.
-  THRESHOLD  Lower flags more. On clean walk A samples 2.3 flagged 3.0% of labelled sidewalk, 2.45 2.4%, 2.6 2.0%. Long
-             thin false flags are the main remaining cost.
+Holes in the focus area (non-sidewalk regions it fully encloses) and the optional extra area are scored too, but only
+sidewalk-labelled pixels feed the reference. Input masks are never changed: rejected pixels only leave the separate
+refined masks. Tests: Test Results/Sobel Test Summary.md.
 """
 import time
 
 import cv2
 import numpy as np
 
-WINDOW = (31, 5)  # sliding-window width and height in pixels, odd
-THRESHOLD = 2.45  # NOT MATCH when the local log texture is more than this many spreads above normal for its row
-MIN_REFERENCE_PX = 500  # with fewer clean sample pixels the reference is not trusted and nothing is flagged
-LOG_SCALE = 46  # brings log brightness back to about the 0-255 range
-EDGE_ERODE = 5  # focus-edge pixels left out of the window average, as the edge itself is a strong gradient
-REFERENCE_ERODE = 15  # the reference sample stays this deep inside the focus area
-BAND_ROWS = 20  # rows per reference band
-MIN_BAND_PX = 150  # bands with fewer sample pixels are skipped
-CURVE_DEGREE = 2  # low enough that one band cannot bend the curve towards itself
-MIN_SPREAD = 0.05  # floor on the spread, in log texture units
-MIN_WEIGHT = 0.02  # floor on the share of a window inside the focus area
+import model_config as cfg
 
-KEPT_COLOR = (0, 200, 0)
-REJECTED_COLOR = (255, 0, 255)
+# Values come from model_config.py (edit them there)
+WINDOW = cfg.SOBEL_WINDOW  # sliding-window width and height in pixels, odd
+THRESHOLD = cfg.SOBEL_THRESHOLD  # NOT MATCH when the local log texture is more than this many spreads above normal for its row
+MIN_REFERENCE_PX = cfg.SOBEL_MIN_REFERENCE_PX  # with fewer clean sample pixels the reference is not trusted and nothing is flagged
+LOG_SCALE = cfg.SOBEL_LOG_SCALE  # brings log brightness back to about the 0-255 range
+EDGE_ERODE = cfg.SOBEL_EDGE_ERODE  # focus-edge pixels left out of the window average, as the edge itself is a strong gradient
+REFERENCE_ERODE = cfg.SOBEL_REFERENCE_ERODE  # the reference sample stays this deep inside the focus area
+BAND_ROWS = cfg.SOBEL_BAND_ROWS  # rows per reference band
+MIN_BAND_PX = cfg.SOBEL_MIN_BAND_PX  # bands with fewer sample pixels are skipped
+CURVE_DEGREE = cfg.SOBEL_CURVE_DEGREE  # low enough that one band cannot bend the curve towards itself
+MIN_SPREAD = cfg.SOBEL_MIN_SPREAD  # floor on the spread, in log texture units
+MIN_WEIGHT = cfg.SOBEL_MIN_WEIGHT  # floor on the share of a window inside the focus area
+KSIZE = cfg.SOBEL_KSIZE  # Sobel kernel size
+MAD_TO_SD = cfg.COLOR_MAD_TO_SD  # MAD of a normal distribution times this is its SD
+
+KEPT_COLOR = cfg.KEPT_COLOR
+REJECTED_COLOR = cfg.REJECTED_COLOR
 
 
 def fill_holes(mask):
@@ -47,8 +51,8 @@ def fill_holes(mask):
 def gradient_magnitude(frame):
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     log = (np.log1p(gray.astype(np.float32)) * LOG_SCALE).astype(np.float32)
-    gx = cv2.Sobel(log, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(log, cv2.CV_32F, 0, 1, ksize=3)
+    gx = cv2.Sobel(log, cv2.CV_32F, 1, 0, ksize=KSIZE)
+    gy = cv2.Sobel(log, cv2.CV_32F, 0, 1, ksize=KSIZE)
     return cv2.magnitude(gx, gy)
 
 
@@ -82,7 +86,7 @@ class SobelTexture:
                 median = np.median(band)
                 centres.append(start + BAND_ROWS / 2)
                 medians.append(median)
-                spreads.append(1.4826 * np.median(np.abs(band - median)))  # scaled to match an SD
+                spreads.append(MAD_TO_SD * np.median(np.abs(band - median)))  # scaled to match an SD
         if len(centres) < 2:
             return None
         y = np.arange(top, top + len(texture), dtype=np.float32)

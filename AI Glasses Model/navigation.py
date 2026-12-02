@@ -1,49 +1,28 @@
 """Navigation: plans a route for the wearer's body across safe sidewalk to a destination on their side of the street.
 
-Runs on top of sidewalk_system.SidewalkNavigator (segmentation, Sobel and colour checks, feature tracking):
+Runs last in sidewalk_system.SidewalkNavigator.process, after segmentation, the checks and feature tracking:
+  1. User width: USER_WIDTH_M on flat ground spans USER_WIDTH_M * (y - horizon) / camera height pixels at image row y,
+     whatever the focal length, so only the camera height is calibrated (calibrate_camera_height(), from the labelled
+     people of dataset_flip). The horizon is feature_tracking.HORIZON_FRAC.
+  2. Forward box (user_corridor): that width, centred, from the bottom row up to the horizon. The checks score it too.
+  3. Destinations: the close cell of the --side half of the centre column, and the middle centre cell. Per row and
+     half, the middle of the widest run of grid nodes whose footprint is wholly safe sidewalk (the focus area minus
+     confirmed obstacle boxes); the furthest rows first.
+  4. Route: A* over grid nodes CELL px apart, from the bottom centre (the wearer). A node is the user's footprint,
+     PATH_WIDTH_FACTOR user widths wide. A footprint touching a confirmed obstacle box, or a pixel that is not walkable
+     or is off the frame, is forbidden. Step cost: UNSAFE_WEIGHT * unsafe share + SIDE_PENALTY * share on an obstacle's
+     less clear side + length in user widths.
+  5. Side of street: with nothing in the way the route goes to the --side half. When a confirmed obstacle is in the
+     way or no route reaches it, both halves are routed and the safest, then furthest, then shortest route wins.
 
-  1. User bounding box. The wearer is USER_WIDTH_M (20 in) wide. On flat ground a width W at image row y spans
-     W * (y - horizon) / camera_height pixels, whatever the focal length, so only the camera height is calibrated:
-     calibrate_camera_height() takes it from the labelled people of dataset_flip (assumed PERSON_HEIGHT_M tall),
-     median 1.58 m on walk A, so the box is ~89 px wide at the bottom of a 960x540 frame. The horizon is
-     feature_tracking.HORIZON_FRAC.
-  2. Forward box. That width, centred on the frame and propagated from the bottom row up to the horizon, is the space
-     the wearer takes walking straight on (user_corridor). It is passed to the checks as extra_area, so they score the
-     union of their usual area (the focus area and its holes) and this box; their references still come from
-     sidewalk pixels only. Along the planned route the box is swept again (swept_mask) to check the route.
-  3. Grid. The centre column of the feature-tracking grid (column_lefts) is split at the frame centre into a left
-     and a right half, each crossed with the close, middle and far regions (R1-R3, region_tops).
-  4. Destination. Two grid cells hold destinations: the close (foreground) cell of the centre-column half matching
-     the side-of-street flag (--side; R1, rows 351-540 at 960x540; right: x 480-720, left: x 240-480) and the very
-     centre cell (R2, rows 254-351, the full centre column x 240-720). Per row and half, a candidate is the middle of
-     the widest run of grid nodes whose footprint is wholly safe sidewalk (the focus area minus confirmed obstacle
-     boxes; tentative boxes are ignored) and not blocked; the highest candidates come first, so destinations sit as
-     far ahead as the sidewalk allows.
-  5. Route. A* over grid nodes CELL px apart, from the bottom centre (the wearer) to the destination. A node stands for
-     the user's footprint there: the CELL rows above it, PATH_WIDTH_FACTOR (1.5) times width_px wide, so the route
-     keeps a quarter user width of clearance on each side of the body. Moves go up, diagonally up or sideways, never
-     back. A footprint touching a confirmed (guaranteed, coasting included) track box is forbidden, and so is one
-     touching a pixel that is not walkable or is off the frame (SIDEWALK_ONLY; walkable is the sidewalk-labelled
-     pixels plus the focus area, which YOLOE may have grown past them): holes and road block it, while sidewalk
-     outside the focus area is passable but costed as unsafe. Each step costs
-     UNSAFE_WEIGHT * (unsafe share of its footprint) + SIDE_PENALTY * (share on a box's less clear side) + its length
-     in user widths: safest first, then the clearer side of each obstacle, then shortest.
-     Side of street: with nothing in the way the route goes to the best destination in the flag's half. When a
-     confirmed box touches the straight way there, or no route reaches it, the flag is dropped (flag_overridden):
-     the best reachable destination of each half (up to MAX_DEST_TRIES rows each) is routed and the route with the
-     least unsafe ground, then the furthest destination, then the shortest length wins, so obstacles on either side
-     can be passed on either side. Side choice per obstacle: for every confirmed box the straight line to the
-     destination runs into, the side with more safe sidewalk pixels in a strip one footprint width wide beside it is
-     preferred; passing on the other side costs SIDE_PENALTY instead of being walled off, so routes through several
-     obstacles stay possible. Status no_path when no destination is reachable.
+Output per frame: the destination, waypoints, side choices, status (ok, unsafe, no_path, no_destination),
+flag_overridden, chosen_half, the lateral offset of the route ~1 m ahead and a steer word.
+Tests: Test Results/Navigation Test Summary.md.
 
-Output: one JSON line per frame with the destination, waypoints, side choices, status (ok, unsafe,
-no_path, no_destination; unsafe when the route uses sidewalk outside the focus area), flag_overridden and chosen_half, the lateral offset in metres of the route ~1 m ahead and a steer word.
+  python3 "AI Glasses Model/navigation.py" --calibrate
+  python3 "AI Glasses Model/navigation.py" --source data/dataset_flip --first 1 --last 60 --side right   # JSON lines only
 
-  python3 navigation.py --calibrate
-  python3 navigation.py --source data/dataset_flip --first 1 --last 60 --side right   # JSON lines only
-
-The route is drawn (draw_route) on the overlay video of simulate_sidewalk.py --video, the full-system overlay.
+The route is drawn (draw_route) on the overlay video of Evaluation and Overlays/simulate_sidewalk.py --video.
 """
 import argparse
 import glob
@@ -56,33 +35,35 @@ import time
 import cv2
 import numpy as np
 
+import model_config as cfg
 from feature_tracking import HORIZON_FRAC, column_lefts, region_tops
 
 # sidewalk_system imports this module (SidewalkNavigator runs navigate()), so it is only imported inside main()
 
-USER_WIDTH_M = 0.508  # 20 inches
-PERSON_HEIGHT_M = 1.7  # assumed height of a labelled person, for calibration
-CAMERA_HEIGHT_M = 1.58  # median of calibrate_camera_height() on walk A (38 people)
-CALIB_MIN_BELOW_PX = 26  # calibration: people whose feet are closer to the horizon than this are skipped (960 wide)
-CALIB_MIN_HEIGHT_PX = 20  # and people shorter than this
-CELL = 8  # grid node spacing in pixels (960x540); also the footprint height
-MIN_WIDTH_PX = 3.0  # rows where the user is narrower than this are too close to the horizon to plan
-UNSAFE_WEIGHT = 1000.0  # step cost per unit of unsafe footprint share: safest first, then shortest
-MAX_DEST_TRIES = 12  # destination rows tried per half, top down, before giving up
-DEST_REGIONS = 3  # centre-column halves are split into regions R1..R3 (close, middle, far)
-SIDEWALK_ONLY = True  # the whole route footprint must stay on walkable pixels (sidewalk | focus; holes and road block it);
+# Values come from model_config.py (edit them there)
+USER_WIDTH_M = cfg.NAV_USER_WIDTH_M  # 20 inches
+PERSON_HEIGHT_M = cfg.NAV_PERSON_HEIGHT_M  # assumed height of a labelled person, for calibration
+CAMERA_HEIGHT_M = cfg.NAV_CAMERA_HEIGHT_M  # median of calibrate_camera_height() on walk A (38 people)
+CALIB_MIN_BELOW_PX = cfg.NAV_CALIB_MIN_BELOW_PX  # calibration: people whose feet are closer to the horizon than this are skipped (960 wide)
+CALIB_MIN_HEIGHT_PX = cfg.NAV_CALIB_MIN_HEIGHT_PX  # and people shorter than this
+CELL = cfg.NAV_CELL  # grid node spacing in pixels (960x540); also the footprint height
+MIN_WIDTH_PX = cfg.NAV_MIN_WIDTH_PX  # rows where the user is narrower than this are too close to the horizon to plan
+UNSAFE_WEIGHT = cfg.NAV_UNSAFE_WEIGHT  # step cost per unit of unsafe footprint share: safest first, then shortest
+MAX_DEST_TRIES = cfg.NAV_MAX_DEST_TRIES  # destination rows tried per half, top down, before giving up
+DEST_REGIONS = cfg.NAV_DEST_REGIONS  # centre-column halves are split into regions R1..R3 (close, middle, far)
+SIDEWALK_ONLY = cfg.NAV_SIDEWALK_ONLY  # the whole route footprint must stay on walkable pixels (sidewalk | focus; holes and road block it);
 # sidewalk outside the focus area is passable but costed as unsafe
-SIDE_PENALTY = 50.0  # step cost per unit of footprint share on the less clear side of a confirmed box
-PATH_WIDTH_FACTOR = 1.5  # the route's footprint is this many user widths wide: the body plus clearance either side
-LOOKAHEAD_WIDTHS = 2.0  # steer from the route point about this many user widths (~1 m) along it
-STRAIGHT_M = 0.15  # lateral offsets below this steer straight
-DATASET = "data/dataset_flip"
-CALIB_WIDTH = 960  # calibration works at the live frame width (sidewalk_system.LIVE_W)
+SIDE_PENALTY = cfg.NAV_SIDE_PENALTY  # step cost per unit of footprint share on the less clear side of a confirmed box
+PATH_WIDTH_FACTOR = cfg.NAV_PATH_WIDTH_FACTOR  # the route's footprint is this many user widths wide: the body plus clearance either side
+LOOKAHEAD_WIDTHS = cfg.NAV_LOOKAHEAD_WIDTHS  # steer from the route point about this many user widths (~1 m) along it
+STRAIGHT_M = cfg.NAV_STRAIGHT_M  # lateral offsets below this steer straight
+DATASET = cfg.NAV_DATASET
+CALIB_WIDTH = cfg.NAV_CALIB_WIDTH  # calibration works at the live frame width (sidewalk_system.LIVE_W)
 
-ROUTE_COLOR = (255, 255, 0)  # padding band: the footprint swept along the route, PATH_WIDTH_FACTOR user widths wide
-LINE_COLOR = (255, 255, 255)  # route line (the user's centre), drawn over a black edge
-DEST_COLOR = (255, 0, 255)
-WALL_COLOR = (0, 0, 160)
+ROUTE_COLOR = cfg.ROUTE_COLOR  # padding band: the footprint swept along the route, PATH_WIDTH_FACTOR user widths wide
+LINE_COLOR = cfg.LINE_COLOR  # route line (the user's centre), drawn over a black edge
+DEST_COLOR = cfg.DEST_COLOR
+WALL_COLOR = cfg.WALL_COLOR
 
 
 def horizon_row(height):
@@ -497,7 +478,7 @@ def json_fields(nav):
 
 def main():
     """Navigation JSON lines alone. The full system with navigation is sidewalk_system.py; its overlay video is
-    simulate_sidewalk.py --video."""
+    Evaluation and Overlays/simulate_sidewalk.py --video."""
     from feature_tracking import add_tracking_args, tracker
     from sidewalk_system import SidewalkNavigator, add_color_args, add_yoloe_args, camera_frame, color_check, yoloe_check
     from sobel_texture import THRESHOLD, WINDOW, SobelTexture
@@ -506,12 +487,12 @@ def main():
     ap.add_argument("--source", help="video file, camera index or directory of jpgs (e.g. data/dataset_flip)")
     ap.add_argument("--first", type=int, default=1, help="first frame of a jpg directory, 1-based")
     ap.add_argument("--last", type=int, default=0, help="last frame of a jpg directory, inclusive (0: all)")
-    ap.add_argument("--side", choices=("left", "right"), default="right", help="side-of-street flag")
+    ap.add_argument("--side", choices=("left", "right"), default=cfg.NAV_SIDE, help="side-of-street flag")
     ap.add_argument("--camera-height", type=float, default=CAMERA_HEIGHT_M, help="camera height above ground, m")
     ap.add_argument("--calibrate", action="store_true",
                     help="estimate the camera height from the person labels of dataset_flip and exit")
     ap.add_argument("--device")
-    ap.add_argument("--sobel", action=argparse.BooleanOptionalAction, default=True, help="run the Sobel texture check")
+    ap.add_argument("--sobel", action=argparse.BooleanOptionalAction, default=cfg.SOBEL_ENABLED, help="run the Sobel texture check")
     ap.add_argument("--sobel-window", type=int, nargs=2, default=WINDOW, metavar=("W", "H"))
     ap.add_argument("--sobel-threshold", type=float, default=THRESHOLD)
     add_color_args(ap)

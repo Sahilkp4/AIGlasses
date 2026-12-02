@@ -1,7 +1,7 @@
 """Side-by-side overlays of the full model (SegFormer, focus area, Sobel, colour difference) with three front ends.
 
-  1  current          sidewalk_system.py before the margin change: 512x512 input, argmax at 1/4 resolution, nearest upsample
-  2  margin, 512x512  the same, with the margin post-processing (sidewalk_system.py as it is now)
+  1  current          AI Glasses Model/sidewalk_system.py before the margin change: 512x512 input, argmax at 1/4 resolution, nearest upsample
+  2  margin, 512x512  the same, with the margin post-processing (AI Glasses Model/sidewalk_system.py as it is now)
   3  margin, 672x384  margin post-processing and a 672x384 input
 
 Nothing else differs: the same model weights, device and fp32; the same OpenCV linear resize, RGB swap and
@@ -11,9 +11,11 @@ simulate_sidewalk.py does). Each frame is scored against its own labels, as simu
 
 The overlay classes, colours and legend are simulate_sidewalk.py's. Writes a video and stills of the target frames.
 
-  python3 render_segformer_compare.py
-  python3 render_segformer_compare.py --limit 60
+  python3 "Evaluation and Overlays/render_segformer_compare.py"
+  python3 "Evaluation and Overlays/render_segformer_compare.py" --limit 60
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), _os.pardir, "AI Glasses Model"))  # the model's modules (sidewalk_system, yoloe_expand, ...)
 import argparse
 import csv
 import os

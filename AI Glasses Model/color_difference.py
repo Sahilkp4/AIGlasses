@@ -1,46 +1,37 @@
-"""Colour difference check: flags focus-area pixels whose Lab a, b colour is far from the frame's median sidewalk colour.
+"""Colour difference check: flags focus-area pixels whose Lab a, b colour is far from the frame's median sidewalk colour
+(cones, bike racks and other coloured objects).
 
-The colour stage of the full model, after segmentation and alongside the Sobel texture check. It replaced the GMM colour
-check (now gmm_color_RETIRED.py). The reference is one robust colour per frame: the median of a and b over the focus
-area, with the spread of each channel estimated from its median absolute deviation (MAD). Each pixel gets the score
+Runs after segmentation, alongside the Sobel texture check. The reference is one robust colour per frame: the median
+of a and b over the sidewalk-labelled focus area, with each channel's spread from its median absolute deviation (MAD).
+Each pixel gets the score
 
     D = sqrt(((a - med_a) / (sigma_a + EPS))^2 + ((b - med_b) / (sigma_b + EPS))^2),   sigma = 1.4826 * MAD
 
-and is flagged when D > threshold. L is left out, so only colour differences are found: potholes, manhole covers and grey
-objects are not. Input masks are never changed, and nothing is kept between frames. Holes in the focus area
-(non-sidewalk regions it fully encloses) are scored too, but only sidewalk-labelled pixels feed the reference.
-
-Everything stays uint8: the median and MAD come from 256-bin histograms, and D^2 is read from a lookup table per
-channel, so the cost is a colour conversion, a blur and a few table lookups.
-
-Tuning:
-  WINDOW         Size of the box blur applied to a, b before scoring; 1 scores raw pixels. Larger suppresses JPEG chroma
-                 noise and seams but dilutes thin objects. On all 600 frames of walk A, 3 beat 1, 5, 7, 9 and 11.
-                 Sized for 960x540 frames.
-  THRESHOLD      Lower flags more. Read together with EPS: the cut-off is THRESHOLD * (sigma + EPS) Lab units per channel.
-  EPS            Added to each sigma in Lab units. Pavement a often has a MAD of a single step (sigma ~1.5), so with a
-                 small EPS any slight tint flags; EPS 4 makes the cut-off about 3.5 * (1.5 + 4) ~ 19 units in a, close
-                 to a fixed colour distance that widens on varied pavement. Walk A, all 600 frames, window 3: EPS 1 at
-                 T 6 flagged 0.38% of clean sidewalk for 86.6% catch of cone and racks; EPS 4 at T 3.5 flagged 0.09% for
-                 86.0%, with the best mask IoU of any setting tried (the GMM: 0.43% for 91.1%).
-  MIN_OBJECT_PX  Smaller flagged blobs are dropped. 50 kept more of the cone than 100 at little extra noise; 25 added
-                 objects without catching more.
+and is flagged when D > THRESHOLD; flagged blobs under MIN_OBJECT_PX are dropped. L is left out, so only colour
+differences are found: grey hazards (potholes, manhole covers) are left to the Sobel check. Holes in the focus area are
+scored too but never feed the reference, input masks are never changed and nothing is kept between frames. Everything
+stays uint8 (histogram median and MAD, lookup tables for D^2), so the check costs a few milliseconds.
+It replaced the GMM colour check (Evaluation and Overlays/gmm_color_RETIRED.py).
+Tests: Test Results/Color Difference Test Summary.md.
 """
 import time
 
 import cv2
 import numpy as np
 
+import model_config as cfg
 from sobel_texture import KEPT_COLOR, REJECTED_COLOR, _tile, fill_holes
 
-WINDOW = 3  # box-blur size in pixels, odd; 1 means no blur
-THRESHOLD = 3.5  # flagged when D is above this
-EPS = 4.0  # added to each channel's sigma, Lab units
-MAD_TO_SD = 1.4826  # MAD of a normal distribution times this is its SD
-MIN_REFERENCE_PX = 500  # with fewer reference pixels the median is not trusted and nothing is flagged
-MIN_OBJECT_PX = 50  # flagged blobs smaller than this are dropped
+# Values come from model_config.py (edit them there)
+WINDOW = cfg.COLOR_WINDOW  # box-blur size in pixels, odd; 1 means no blur
+THRESHOLD = cfg.COLOR_THRESHOLD  # flagged when D is above this
+EPS = cfg.COLOR_EPS  # added to each channel's sigma, Lab units
+MAD_TO_SD = cfg.COLOR_MAD_TO_SD  # MAD of a normal distribution times this is its SD
+MIN_REFERENCE_PX = cfg.COLOR_MIN_REFERENCE_PX  # with fewer reference pixels the median is not trusted and nothing is flagged
+MIN_OBJECT_PX = cfg.COLOR_MIN_OBJECT_PX  # flagged blobs smaller than this are dropped
+BLOB_CONNECTIVITY = cfg.COLOR_BLOB_CONNECTIVITY  # connectivity of flagged blobs
 
-COLOR_REJECTED_COLOR = (0, 255, 255)
+COLOR_REJECTED_COLOR = cfg.COLOR_REJECTED_COLOR
 
 _LEVELS = np.arange(256, dtype=np.float64)
 
@@ -112,7 +103,7 @@ class ColorDifference:
                 lut_b = (((_LEVELS - mb) / (sb + self.eps)) ** 2).astype(np.float32)
                 d2 = lut_a[ab[:, :, 0]] + lut_b[ab[:, :, 1]]
                 flagged = (area & (d2 > self.threshold ** 2)).astype(np.uint8)
-                n, lab, stats, _ = cv2.connectedComponentsWithStats(flagged, connectivity=8)
+                n, lab, stats, _ = cv2.connectedComponentsWithStats(flagged, connectivity=BLOB_CONNECTIVITY)
                 big = 1 + np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= self.min_object_px)
                 keep = np.zeros(n, bool)
                 keep[big] = True

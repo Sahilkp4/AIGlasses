@@ -1,4 +1,4 @@
-"""Tune and check the colour difference check (color_difference.py) on walk A.
+"""Tune and check the colour difference check (AI Glasses Model/color_difference.py) on walk A.
 
 SegFormer runs once per frame and the masks are cached; only the colour check is repeated, Sobel off. Scores:
   iou, precision, recall  refined sidewalk (sidewalk minus colour flags) against the labels, pooled over all frames
@@ -11,15 +11,17 @@ SegFormer runs once per frame and the masks are cached; only the colour check is
   objects_per_min         flagged objects on clean frames, at the camera rate
   ms_mean, ms_p95         stage time per frame, single thread, median of --repeats runs per frame
 
-Two settings are reported: the highest pooled IoU (the selection rule; the defaults in color_difference.py won it to
+Two settings are reported: the highest pooled IoU (the selection rule; the defaults in AI Glasses Model/color_difference.py won it to
 within 0.0001), and the highest catch within --max-false-flags (default 0.43%, the retired GMM's rate on all 600 frames;
 ties: fewer objects/min). With a small EPS, IoU falls with every flag, as the labels call almost everything in focus
 sidewalk, so the IoU rule is only meaningful once EPS is swept too.
 
-  python3 eval_color_difference.py                  # score the current defaults on all 600 frames
-  python3 eval_color_difference.py --windows 3 5 --eps 3 4 5 --min-object 25 50 --thresholds 3 3.5 4 4.5 5   # a sweep
-  python3 eval_color_difference.py --frames sample --windows 5 --eps 1 --min-object 100 --thresholds 7
+  python3 "Evaluation and Overlays/eval_color_difference.py"                  # score the current defaults on all 600 frames
+  python3 "Evaluation and Overlays/eval_color_difference.py" --windows 3 5 --eps 3 4 5 --min-object 25 50 --thresholds 3 3.5 4 4.5 5   # a sweep
+  python3 "Evaluation and Overlays/eval_color_difference.py" --frames sample --windows 5 --eps 1 --min-object 100 --thresholds 7
 """
+import os as _os, sys as _sys
+_sys.path.insert(0, _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), _os.pardir, "AI Glasses Model"))  # the model's modules (sidewalk_system, yoloe_expand, ...)
 import argparse
 import csv
 import json
