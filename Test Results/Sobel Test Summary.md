@@ -36,6 +36,9 @@ The first design worked but flagged too much distant sidewalk. The second round 
 
 `--sobel-window` now takes a width and a height, for example `--sobel-window 31 5`. Both must be odd and at least 3.
 
+- **Window shape:** wide and short, because perspective flattens ground features. It fits cracks running across the path and may dilute cracks running along it, which are untested. It is sized for 960 x 540 frames.
+- **Threshold, final design:** on clean walk A samples, 2.3 flagged 3.0% of labelled sidewalk, 2.45 flagged 2.4% and 2.6 flagged 2.0%. Long thin false flags are the main remaining cost.
+
 ## Final results
 Walk A, frames 1-600, each frame scored against its own labels, with the GMM on in both runs. The earlier run with neither check scored 0.663 IoU and 77.5% near-field coverage.
 

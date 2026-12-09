@@ -29,9 +29,37 @@ YOLOE_MEMORY_ENABLED = True  # Score the last YOLOE_MEMORY_SIZE prompt embedding
 #                              this frame's prompt; less sidewalk recovered when the prompt matches weakly or is missing.
 YOLOE_MEMORY_GATE = True  # Store only embeddings whose prompt box is big enough and found a match (see
 #                           YOLOE_MEMORY_MIN_BOX). False: sliver / failed prompts enter the memory too (more wrong matches).
+YOLOE_GATE = "off"  # Run YOLOE only when navigation needs it (test: Test Results/YOLOE Navigation Gate Test Summary.md).
+#   "off": every frame (default). "retry": the frame runs without YOLOE first; if its route triggers (no_path,
+#   no_destination, unsafe, or a destination in grid row R1, the bottom 35%), the tracker is rolled back and the frame
+#   reruns with YOLOE. "previous": YOLOE runs on this frame if the previous frame's route triggered (no rerun).
+#   Measured on walk A (live 2 FPS): off 123 ms mean, IoU 0.820, 372 ok routes; retry 112 ms, IoU 0.788, 362 ok;
+#   previous 103 ms, IoU 0.783, 354 ok. Not adopted: the frames it skips lose ~0.05 IoU (YOLOE helps even when a
+#   route is found), so keep "off" unless speed matters more than recall.
+YOLOE_GATE_RULE = "route"  # What triggers YOLOE under a gate. "route": no_path / no_destination / unsafe / R1 destination
+#   (the Dec 5 first test). "sufficient": SegFormer's route is missing, does not reach grid row R2, has too little room
+#   (YOLOE_GATE_MIN_ROOM) or jumps sideways (YOLOE_GATE_JUMP_M). See Test Results/YOLOE When Needed Test Summary.md.
+#   Walk A live 2 FPS (retry, sufficient, room 0.5): hold 2 112 ms mean / 159 p95, YOLOE on 72% of frames, routes
+#   69.3 -> 68.5%, R2 55.0 -> 53.5%; jump 0.3 118 / 173 ms, steadiest steering (21.8 -> 19.6 changes/min); with crop,
+#   hold 2 and jump 0.3: 112 / 158 ms, routes 68.5%, R2 53.7%. YOLOE always: 123 / 163 ms. SegFormer alone is
+#   insufficient on ~59% of walk A frames, so gating saves little there.
+YOLOE_GATE_MIN_ROOM = 0.0  # "sufficient" rule: YOLOE runs when less than this share of the user's forward corridor is
+#   walkable in R1 or R2 (0: room is not checked). UP: YOLOE more often, more room to plan. DOWN: faster.
+YOLOE_GATE_HOLD = 0  # After YOLOE triggers, it also runs on the next N frames without the first pass (retry gate).
+#   UP: steadier masks and routes, YOLOE more often. 0: decided frame by frame.
+YOLOE_GATE_JUMP_M = 0.0  # "sufficient" rule: YOLOE runs when SegFormer's route steers more than this (metres, ~1 m
+#   ahead) away from the last route shown. 0: off. DOWN: steadier steering, YOLOE more often.
+YOLOE_CROP_TOP = 264 / 540  # Default (Dec 5): YOLOE runs only on the rows below this share of the frame height, the
+#   horizon (keep equal to TRACK_HORIZON_FRAC; navigation never plans above row 275 of 540). Cuts grid rows R3, R4 and the
+#   top 10 rows of R2 from YOLOE; SegFormer's sidewalk there is kept. None / 0 (--yoloe-crop-top 0): the whole frame.
+#   Smaller input and masks: faster; no YOLOE pixels above it (far-field tracking relies on SegFormer alone).
+#   Walk A live with 0.4889: 123 / 163 -> 118 / 152 ms (mean / p95), routes 69.3 -> 68.8%, R2 55.0 -> 53.8%, steadier
+#   steering (21.8 -> 21.0 changes/min), IoU 0.820 -> 0.819. YOLOE pass 34.5 -> 30.2 ms (overhead-bound on MPS).
 TRACKING_ENABLED = True  # Feature tracking across frames (confirms / dismisses flagged blobs). False: per-frame flags
 #                          only; noisier, and navigation is turned off (it needs confirmed obstacles).
 NAVIGATION_ENABLED = True  # Route planning. False: obstacle detection only.
+PARALLEL_CHECKS = True  # Run the Sobel and colour checks in two threads when both are on (--no-parallel-checks).
+#                         Identical output; walk A: 7.6 -> 4.6 ms. False: one after the other (e.g. on a single core).
 NAV_SIDE = "right"  # Side-of-street flag: "right" or "left". The destination half the route prefers when nothing blocks it.
 FP16 = None  # SegFormer half precision. None: auto (on for mps / cuda, off on CPU). True: force (faster on GPU, ~same
 #              masks; not faster on CPU). False: force fp32 (≈2.5x slower on MPS, identical IoU).
@@ -255,6 +283,72 @@ NAV_SIDE_PENALTY = 50.0  # Step cost per unit share on the less clear side of a 
 #   the clearer side. DOWN: picks the shorter side more often. 0 = no side preference.
 NAV_SIDEWALK_ONLY = True  # The whole route footprint must stay on walkable pixels (holes and road block it). False:
 #   routes may cross non-walkable pixels (costed unsafe instead of forbidden).
+
+# ---- Planner choice and the Point C planners (nav_planners.py) ----
+NAV_PLANNER = "dp"  # "dp" (nav_planners.py, the default since Dec 5: Point C anywhere safe, toward the last frame's
+#   destination B, route centred between obstacles; 2.6 ms vs 7.3 ms, 420 vs 413 routes on walk A), "astar"
+#   (navigation.Planner, destinations in the centre-column cells), or "jps", "greedy", "beam", "medial" (tested, not
+#   adopted). See Test Results/Navigation Planner Test Summary.md.
+NAV_C_MIN_WIDTH_PX = 0.5  # nav_planners: grid rows reach up to where the user is this wide. 0.5 = just below the
+#   horizon (no row limit). UP: plans less far ahead. DOWN: no effect below the horizon (the user width is 0 there).
+NAV_CLEAR_CAP_WIDTHS = 4.0  # nav_planners: clearance (route centre to unsafe ground, user widths; ~0.5 m each) beyond
+#   this earns nothing more. The feasible minimum is NAV_PATH_WIDTH_FACTOR / 2. UP: centres in wider spaces too.
+#   DOWN: routes run straighter in wide spaces.
+NAV_CLEAR_WEIGHT = 1.0  # nav_planners: route cost per node is NAV_CLEAR_WEIGHT / clearance (user widths). UP: safer,
+#   more centred routes, longer detours. DOWN: shorter routes closer to obstacles.
+NAV_B_WEIGHT = 4.0  # nav_planners: Point C cost per frame width of pixel distance from B. UP: C sticks to the last
+#   destination. DOWN: C follows the safest frontier point.
+NAV_SIDE_WEIGHT = 1.0  # nav_planners: Point C cost when C is not on the preferred half. Keep it below the clearance
+#   cost of a tighter route so the side never overrides safety. UP: stronger side preference. 0 = none.
+NAV_FRONTIER_ROWS = 3  # nav_planners, detours only: C is chosen on this many furthest reachable grid rows (Dec 6: 3,
+#   was 1). 1 = as far forward as possible. UP: C steadier near B, but a little nearer.
+NAV_C_RULE = "smooth"  # nav_planners: how Point C and the route are picked (late Dec 6). "smooth": one continuous
+#   planner that follows the last route (NAV_DEV_WEIGHT, NAV_REF_KEEP_PER_S), centres only near obstacles
+#   (NAV_SMOOTH_CLEAR_CAP_WIDTHS), smooths the line and rate-limits the cue (NAV_MAX_LATERAL_RATE, NAV_STRAIGHT_EXIT_M).
+#   "straight": straight ahead while it is safe far enough (NAV_STRAIGHT_*), otherwise "b_first". "b_first": closest to B first (feasible nodes only, so still
+#   safe), then route clearance, then side. "weighted": the summed score above. A first frame (no B) that cannot go
+#   straight uses "weighted".
+NAV_STRAIGHT_CLEAR_WIDTH_PX = 45.0  # nav_planners, NAV_C_RULE "straight": straight ahead (the frame centre column) is
+#   kept while the padded footprint is safe up to the row where the user is this wide (960-px frames; 45 px is ~8 m on
+#   dataset_flip, assuming a ~70 deg phone lens). UP: a shorter clear stretch is enough, so straight is kept more and
+#   detours start later. DOWN: needs more clear ground ahead, so detours start earlier.
+NAV_STRAIGHT_KEEP_FACTOR = 1.5  # nav_planners "straight": hysteresis. After a straight frame (B on the centre column),
+#   staying straight needs clear ground only up to where the user is NAV_STRAIGHT_CLEAR_WIDTH_PX * this wide (nearer).
+#   1 = no hysteresis. UP: fewer switches between straight and detour, but detours start later.
+NAV_DEV_WEIGHT = 2.0  # nav_planners "smooth": route cost per node per unit of offset from the reference. The offset is
+#   in pixels, i.e. a difference in direction (bearing), the same at every distance; one unit is NAV_DEV_UNIT_FRAC of
+#   the frame width (~4 deg on dataset_flip); quadratic up to NAV_DEV_SOFT_UNITS, linear beyond. The reference is the
+#   last frame's route (straight ahead on a first frame). UP: the direction changes less between frames, but obstacles
+#   are passed closer. DOWN: each frame plans more freely.
+NAV_DEV_UNIT_FRAC = 0.05  # nav_planners "smooth": one deviation unit, as a share of the frame width (48 px at 960).
+NAV_DEV_SOFT_UNITS = 0.5  # nav_planners "smooth": deviation cost is quadratic up to this many units (gentle near the
+#   reference), linear beyond (so a needed detour is not over-penalised).
+NAV_SMOOTH_CLEAR_WEIGHT = 10.0  # nav_planners "smooth": margin penalty per node: this at the minimum clearance
+#   (NAV_PATH_WIDTH_FACTOR / 2), falling quadratically to 0 at NAV_SMOOTH_CLEAR_CAP_WIDTHS. UP: keeps the full margin
+#   at more cost of direction. DOWN: follows the last route more closely, passing obstacles nearer.
+NAV_REF_KEEP_PER_S = 0.85  # nav_planners "smooth": share of the reference's offset from straight ahead kept per second
+#   (0.85 = ~0.98 per 0.1 s; with NAV_REF_RETURN_PX_PER_S). UP: a detour is held longer. DOWN: routes ease back to straight sooner. 1 = never eases.
+NAV_REF_RETURN_PX_PER_S = 40.0  # nav_planners "smooth": the reference's offset from straight ahead also shrinks by this
+#   many pixels per second (960-wide frames), so it reaches straight ahead instead of stalling between grid columns
+#   (8 px). UP: returns to straight sooner.
+NAV_SMOOTH_CLEAR_CAP_WIDTHS = 1.25  # nav_planners "smooth": clearance beyond this (user widths, route centre to unsafe
+#   ground) earns nothing more, so centring acts only near obstacles. UP: centres in wider spaces too (more wandering).
+NAV_TURN_WEIGHT = 2.0  # nav_planners "smooth": route cost per deviation unit (NAV_DEV_UNIT_FRAC of the width) of
+#   sideways travel, the same at every row, so an S-bend (twice the sideways travel) costs more than one bend.
+#   UP: fewer, gentler bends near the wearer. 0 = off.
+NAV_MAX_LATERAL_RATE = 0.3  # nav_planners "smooth": the cue's lateral offset changes by at most this many metres per
+#   second, but is always clamped into the safe ground at the look-ahead row. UP: reacts faster. DOWN: smoother.
+NAV_STRAIGHT_EXIT_M = 0.10  # nav_planners "smooth": a left/right cue returns to "straight" only below this offset
+#   (it starts at NAV_STRAIGHT_M). Equal to NAV_STRAIGHT_M = no hysteresis.
+NAV_CAMERA_FPS = 10.0  # Camera rate assumed for the time-based navigation settings when the caller does not set
+#   SidewalkNavigator.camera_fps (dataset_flip is 2 FPS; the live simulations set it).
+NAV_SMOOTHER = "chaikin"  # nav_planners "smooth": how the dp route is smoothed. "chaikin": corner cutting with a
+#   safety check (default). "qp": prototype corridor QP (Apollo-style piecewise jerk; Dec 6 test: fewer zigzags,
+#   but less clearance, a jumpier cue on WalkingTours and +1-2 ms, so not adopted; see Smooth Path Algorithms Review).
+NAV_QP_REF_WEIGHT = 0.3  # "qp": pull toward the last frame's route. UP: steadier between frames, less centred.
+NAV_QP_BEND_WEIGHT = 30.0  # "qp": curvature cost. UP: smoother, cuts further from the dp route (300 broke centring).
+NAV_QP_JERK_WEIGHT = 10.0  # "qp": change-of-curvature cost. UP: gentler bends.
+NAV_BEAM_K = 8  # nav_planners "beam": sideways positions kept per row. UP: closer to "dp", slower.
 
 # ---- Steering output ----
 NAV_LOOKAHEAD_WIDTHS = 2.0  # Steer toward the route point this many user widths (~1 m) ahead. UP: smoother, earlier

@@ -1,14 +1,16 @@
 """Main pipeline: finds the walkable sidewalk in each camera frame, removes hazards from it and plans a route.
 
 Per frame (SidewalkNavigator.process):
-  1. Segmentation: SegFormer-B2 (ADE20K, nvidia/segformer-b2-finetuned-ade-512-512) at 512x512, fp16 on a GPU. A pixel
+  1. Segmentation: SegFormer-B2 (ADE20K, nvidia/segformer-b2-finetuned-ade-512-512) at 512x512, fp16 on a GPU (the
+     resize runs on the CPU, the normalisation on the device). A pixel
      is sidewalk only where the summed softmax of the walkable classes (sidewalk, path) is above MIN_WALK_PROB (the
      confidence gate; --min-walk-prob 0 brings back the margin method, top class walkable). The largest connected
      sidewalk region is the focus area.
   2. YOLOE expansion (yoloe_expand.py): recovers sidewalk SegFormer missed; the focus area grows by every match.
   3. Checks: the Sobel texture check (sobel_texture.py) and the colour difference check (color_difference.py) flag
      hazards in the focus area, the holes it encloses and, with navigation on, the user's forward box. They learn their
-     references from SegFormer's own sidewalk only, so YOLOE pixels are scored but never teach them.
+     references from SegFormer's own sidewalk only, so YOLOE pixels are scored but never teach them. With both on they
+     run in two threads (PARALLEL_CHECKS; identical output).
   4. Feature tracking (feature_tracking.py) confirms flagged blobs across frames; YOLOE pixels inside confirmed
      obstacle boxes are then cut (--yoloe-cut).
   5. Refined masks: the focus and sidewalk masks minus everything rejected. Navigation (navigation.py) routes over
@@ -32,9 +34,11 @@ Test history: Test Results/SegFormer Front End Test Summary.md (model, input siz
   python3 "AI Glasses Model/sidewalk_system.py" --source walk.mov --model tobiasc/segformer-b0-finetuned-segments-sidewalk --no-fp16   # old B0
 """
 import argparse
+import copy
 import json
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -61,6 +65,7 @@ ADE20K_WALKABLE = cfg.SEG_WALKABLE_ADE20K  # walkable classes of ADE20K checkpoi
 ROAD = cfg.SEG_ROAD_CLASSES  # road classes (ADE20K, sidewalk-semantic), for certain_road
 MIN_WALK_PROB = cfg.SEG_MIN_WALK_PROB  # confidence gate: sidewalk only where the walkable classes' summed softmax is above this
 FOCUS_CONNECTIVITY = cfg.FOCUS_CONNECTIVITY  # connectivity of the largest-region search
+PARALLEL_CHECKS = cfg.PARALLEL_CHECKS  # run the Sobel and colour checks in two threads
 DIR_SOURCE_FPS = cfg.DIR_SOURCE_FPS  # debug-video frame rate for a jpg directory
 VIDEO_FPS_FALLBACK = cfg.VIDEO_FPS_FALLBACK  # debug-video frame rate when the video reports none
 
@@ -150,6 +155,20 @@ def add_yoloe_args(ap):
                     help="sliding window: the last N stored embeddings (frames with no focus area do not update it)")
     ap.add_argument("--yoloe-memory-gate", action=argparse.BooleanOptionalAction, default=cfg.YOLOE_MEMORY_GATE,
                     help="store only embeddings whose box covers >= 1%% of the frame and whose own class matched")
+    ap.add_argument("--yoloe-gate", choices=("off", "retry", "previous"), default=cfg.YOLOE_GATE,
+                    help="run YOLOE only when navigation needs it: retry (same frame, rerun) or previous (decided by "
+                         "the last frame's route); off runs it every frame")
+    ap.add_argument("--yoloe-gate-rule", choices=("route", "sufficient"), default=cfg.YOLOE_GATE_RULE,
+                    help="gate trigger: route (no route / unsafe / R1 destination) or sufficient (no route, not reaching "
+                         "R2, too little corridor room, or a sideways jump)")
+    ap.add_argument("--yoloe-gate-min-room", type=float, default=cfg.YOLOE_GATE_MIN_ROOM,
+                    help="sufficient rule: run YOLOE when the walkable share of the forward corridor in R1 or R2 is below this")
+    ap.add_argument("--yoloe-gate-hold", type=int, default=cfg.YOLOE_GATE_HOLD,
+                    help="retry gate: after a trigger, run YOLOE on the next N frames directly")
+    ap.add_argument("--yoloe-gate-jump-m", type=float, default=cfg.YOLOE_GATE_JUMP_M,
+                    help="sufficient rule: run YOLOE when SegFormer's route steers this many metres from the last route shown")
+    ap.add_argument("--yoloe-crop-top", type=float, default=cfg.YOLOE_CROP_TOP,
+                    help="run YOLOE only below this share of the frame height (default: the horizon, 264/540); 0: the whole frame")
 
 
 def memory_check(args):
@@ -164,19 +183,49 @@ def yoloe_check(args, device=None):
     if not args.yoloe:
         return None
     return YoloeExpand(args.yoloe_weights, device or args.device, args.yoloe_conf, args.yoloe_cut, args.yoloe_imgsz,
-                       memory=memory_check(args), veto_prob=args.yoloe_veto_prob)
+                       memory=memory_check(args), veto_prob=args.yoloe_veto_prob,
+                       gate=getattr(args, "yoloe_gate", cfg.YOLOE_GATE),
+                       gate_rule=getattr(args, "yoloe_gate_rule", cfg.YOLOE_GATE_RULE),
+                       gate_min_room=getattr(args, "yoloe_gate_min_room", cfg.YOLOE_GATE_MIN_ROOM),
+                       gate_hold=getattr(args, "yoloe_gate_hold", cfg.YOLOE_GATE_HOLD),
+                       gate_jump_m=getattr(args, "yoloe_gate_jump_m", cfg.YOLOE_GATE_JUMP_M),
+                       crop_top=getattr(args, "yoloe_crop_top", cfg.YOLOE_CROP_TOP))
+
+
+class StageClock:
+    """Wall time (perf_counter) and CPU time (process_time: every thread of the process) of each pipeline stage, in ms.
+    CPU well below wall means the stage mostly waits (on the GPU, or on threads it started); CPU near or above wall
+    means it is CPU work."""
+
+    def __init__(self):
+        self.wall, self.cpu = {}, {}
+
+    def start(self):
+        self._t, self._c = time.perf_counter(), time.process_time()
+
+    def stop(self, name):
+        self.wall[name] = 1000 * (time.perf_counter() - self._t)
+        self.cpu[name] = 1000 * (time.process_time() - self._c)
 
 
 class SidewalkNavigator:
     def __init__(self, device=None, sobel=None, color=None, tracker=None, side=None,
                  camera_height=navigation.CAMERA_HEIGHT_M, model_in=(MODEL_IN, MODEL_IN), model=MODEL,
-                 walkable=None, fp16=None, yoloe=None, min_walk_prob=MIN_WALK_PROB):
+                 walkable=None, fp16=None, yoloe=None, min_walk_prob=MIN_WALK_PROB, parallel_checks=PARALLEL_CHECKS,
+                 nav_planner=None):
         self.sobel = sobel  # optional SobelTexture; None runs segmentation only
         self.color = color  # optional ColorDifference
+        # with both checks on, run them in two threads (identical output); None runs them one after the other
+        self._pool = ThreadPoolExecutor(2) if parallel_checks and sobel and color else None
         self.tracker = tracker  # optional FeatureTracker; keeps state between frames
         self.yoloe = yoloe  # optional YoloeExpand; None keeps SegFormer's focus area
         self.side = side  # side-of-street flag "left" / "right" runs navigation; None leaves it off
         self.camera_height = camera_height
+        self.nav_planner = nav_planner or navigation.PLANNER  # "astar" or a nav_planners.py planner
+        self._nav_b = None  # navigation memory between frames: navigation.carry() of the last result (Point B, or the
+        # "smooth" rule's last route and cue)
+        self._nav_index = None  # camera frame index of that result (for dt)
+        self.camera_fps = cfg.NAV_CAMERA_FPS  # callers that know the camera rate set it (time-based navigation settings)
         self.model_in = model_in  # SegFormer input (width, height), or "frame" for each frame's own size
         self.last_input_shape = None  # shape of the last pixel_values tensor given to SegFormer (N, C, H, W)
         self.last_logits_shape = None  # and of the logits it returned
@@ -197,6 +246,14 @@ class SidewalkNavigator:
         self._sidewalk_idx = torch.tensor(self.sidewalk_ids, device=self.device)
         self._other_idx = torch.tensor(other_ids, device=self.device)
         self._road_idx = torch.tensor([names[n] for n in ROAD if n in names], device=self.device)
+        # normalisation constants on the device: _preprocess uploads the uint8 image and normalises there
+        self._mean = torch.tensor(MEAN, device=self.device).view(1, 3, 1, 1)
+        self._std = torch.tensor(STD, device=self.device).view(1, 3, 1, 1)
+
+    def reset_navigation(self):
+        """Forgets the navigation memory (Point B, or the "smooth" rule's last route and cue): a new session starts
+        straight ahead."""
+        self._nav_b = self._nav_index = None
 
     def _sync(self):
         """Waits for queued GPU work, so stage timings are not shifted into whichever stage reads results back."""
@@ -206,10 +263,12 @@ class SidewalkNavigator:
             torch.cuda.synchronize()
 
     def _preprocess(self, frame, size=(MODEL_IN, MODEL_IN)):
-        """BGR frame to a normalised RGB tensor of size (width, height) on the device."""
-        x = cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR)[:, :, ::-1]
-        x = (x.astype(np.float32) / 255 - MEAN) / STD
-        return torch.from_numpy(np.ascontiguousarray(x.transpose(2, 0, 1)[None])).to(self.device, self.dtype)
+        """BGR frame to a normalised RGB tensor of size (width, height) on the device. Only the resize runs on the CPU:
+        the uint8 image is uploaded (4x smaller than float32) and the channel swap and normalisation (fp32, then cast
+        to the model's dtype) run on the device. Same values as normalising in numpy (identical masks on walk A)."""
+        x = cv2.resize(frame, size, interpolation=cv2.INTER_LINEAR)
+        t = torch.from_numpy(x).to(self.device).permute(2, 0, 1)[None].flip(1).float()  # BGR -> RGB
+        return ((t / 255 - self._mean) / self._std).to(self.dtype)
 
     def sidewalk_margin(self, logits, size):
         """Best SIDEWALK logit minus best other logit, bilinearly upsampled to size (height, width). Positive where a
@@ -241,23 +300,24 @@ class SidewalkNavigator:
         """Pixels whose summed softmax over the ROAD classes is above prob."""
         return self.class_probs(logits, size, self._road_idx, prob)
 
-    def segment(self, frame, timing=None, road_prob=None, walk_prob=None):
+    def segment(self, frame, timing=None, road_prob=None, walk_prob=None, cpu=None):
         """Boolean sidewalk mask at frame resolution (the margin method). timing, if given, receives preprocess_ms,
-        inference_ms and postprocess_ms. With road_prob, returns (sidewalk mask, certain-road mask, confident-walkable
-        mask) instead; the last is None unless walk_prob is given (walkable classes' summed softmax above it)."""
-        t0 = time.perf_counter()
+        inference_ms and postprocess_ms (wall time); cpu, if given, the same keys as CPU time. With road_prob, returns
+        (sidewalk mask, certain-road mask, confident-walkable mask) instead; the last is None unless walk_prob is given
+        (walkable classes' summed softmax above it)."""
+        t0, c0 = time.perf_counter(), time.process_time()
         h, w = frame.shape[:2]
         x = self._preprocess(frame, (w, h) if self.model_in == "frame" else tuple(self.model_in))
         if timing is not None:
             self._sync()
-        t1 = time.perf_counter()
+        t1, c1 = time.perf_counter(), time.process_time()
         with torch.no_grad():
             logits = self.model(pixel_values=x).logits
             self._logits = logits  # kept for veto_mask
             self.last_input_shape, self.last_logits_shape = tuple(x.shape), tuple(logits.shape)
             if timing is not None:
                 self._sync()
-            t2 = time.perf_counter()
+            t2, c2 = time.perf_counter(), time.process_time()
             if self.min_walk_prob is None:
                 mask = self.sidewalk_margin(logits, (h, w)) > 0
             else:  # confidence gate: only confidently walkable pixels are sidewalk
@@ -271,6 +331,10 @@ class SidewalkNavigator:
             t3 = time.perf_counter()
             timing.update({"preprocess_ms": 1000 * (t1 - t0), "inference_ms": 1000 * (t2 - t1),
                            "postprocess_ms": 1000 * (t3 - t2)})
+        if cpu is not None:
+            c3 = time.process_time()
+            cpu.update({"preprocess_ms": 1000 * (c1 - c0), "inference_ms": 1000 * (c2 - c1),
+                        "postprocess_ms": 1000 * (c3 - c2)})
         return out
 
     @staticmethod
@@ -280,53 +344,52 @@ class SidewalkNavigator:
             return np.zeros_like(label)
         return lab == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
 
-    def process(self, frame, frame_index=None, extra_area=None):
-        """frame: BGR image. Returns the sidewalk label mask, the focus area mask (expanded by YOLOE when it is on;
-        SegFormer's is then segformer_focus), the walkable mask (sidewalk | focus) and the latency, plus the
-        SobelTexture.verify, ColorDifference.verify and FeatureTracker.update results for the stages that are on. The
-        refined masks leave out what any stage rejected; with tracking on, that is the tracker's tracked_anomaly.
-        frame_index (camera frame number) lets the tracker scale its motion over dropped frames. latency_ms includes
-        every stage; timing_ms splits it by stage. extra_area (optional boolean mask) is scored by the checks in
-        addition to the focus area and its holes. With side set, extra_area defaults to the user's forward bounding box
-        (returned as corridor) and navigation.navigate() runs last; its result is returned as navigation."""
-        t0 = time.perf_counter()
-        timing = {}
-        if self.side and extra_area is None:
-            h, w = frame.shape[:2]
-            if self._corridor is None or self._corridor.shape != (h, w):
-                self._corridor = navigation.user_corridor(h, w, self.camera_height)
-            extra_area = self._corridor
-        sidewalk = self.segment(frame, timing)
-        t = time.perf_counter()
-        focus = self._largest_region(sidewalk)
+    def _finish(self, frame, frame_index, sidewalk, focus, extra_area, clk, use_yoloe=True, tick=True):
+        """The stages after the focus area: YOLOE (when use_yoloe; otherwise its not-run output), the checks, tracking,
+        the obstacle cut, refinement and navigation. Stage times go into clk. Returns the result keys (with sidewalk and
+        the final focus area); no state but the tracker's and the YOLOE memory's changes, so a pass can be redone after
+        restoring the tracker."""
+        timing, cpu = clk.wall, clk.cpu
         out = {"sidewalk": sidewalk, "focus": focus}
-        timing["masks_ms"] = 1000 * (time.perf_counter() - t)
-        if self.yoloe:
-            t = time.perf_counter()
+        if self.yoloe and not use_yoloe:
+            out.update(self.yoloe.skip(focus, tick))
+        elif self.yoloe:
+            clk.start()
             veto = self.veto_mask(self.yoloe.veto_prob, focus.shape)
             out.update(self.yoloe.expand(frame, focus, veto))  # "focus" becomes the expanded focus area (no cut yet)
             focus = out["focus"]
-            timing["yoloe_ms"] = 1000 * (time.perf_counter() - t)
-        if self.sobel:
-            t = time.perf_counter()
-            out.update(self.sobel.verify(frame, sidewalk, focus, extra_area))
-            timing["sobel_ms"] = 1000 * (time.perf_counter() - t)
-        if self.color:
-            t = time.perf_counter()
-            out.update(self.color.verify(frame, sidewalk, focus, extra_area))
-            timing["color_ms"] = 1000 * (time.perf_counter() - t)
+            clk.stop("yoloe_ms")
+        if self.sobel and self.color and self._pool is not None:
+            # both checks read the same masks and write nothing shared; OpenCV / numpy release the GIL, so they overlap
+            clk.start()
+            fs = self._pool.submit(self.sobel.verify, frame, sidewalk, focus, extra_area)
+            fc = self._pool.submit(self.color.verify, frame, sidewalk, focus, extra_area)
+            out.update(fs.result())
+            out.update(fc.result())
+            # timing_ms holds stages that add up to the latency, so only the wall time of both checks together goes in;
+            # each check's own time is still out["sobel_ms"] / out["color_ms"] (measured inside its thread)
+            clk.stop("checks_ms")
+        else:
+            if self.sobel:
+                clk.start()
+                out.update(self.sobel.verify(frame, sidewalk, focus, extra_area))
+                clk.stop("sobel_ms")
+            if self.color:
+                clk.start()
+                out.update(self.color.verify(frame, sidewalk, focus, extra_area))
+                clk.stop("color_ms")
         flagged = np.zeros_like(focus)
         for k in ("anomaly", "color_anomaly"):
             if k in out:
                 flagged |= out[k]
         if self.tracker and (self.sobel or self.color):
-            t = time.perf_counter()
+            clk.start()
             out.update(self.tracker.update(sidewalk, focus, flagged, frame_index))
-            timing["tracking_ms"] = 1000 * (time.perf_counter() - t)
+            clk.stop("tracking_ms")
         if self.yoloe and self.yoloe.cut:
             # Obstacle cut: YOLOE pixels inside this frame's confirmed obstacle boxes (needs tracking) are removed;
             # SegFormer's own focus pixels are never cut
-            t = time.perf_counter()
+            clk.start()
             barrier = confirmed_box_mask(out["tracks"], focus.shape) if "tracks" in out else None
             if barrier is not None and out["yoloe_ran"] and barrier.any():
                 candidate = focus
@@ -334,25 +397,113 @@ class SidewalkNavigator:
                 out["yoloe_cut"] = candidate & ~focus  # YOLOE pixels inside the boxes
             else:
                 out["yoloe_cut"] = np.zeros_like(focus)
-            timing["yoloe_cut_ms"] = 1000 * (time.perf_counter() - t)  # reported every frame
+            clk.stop("yoloe_cut_ms")  # reported every frame
         out["walkable"] = sidewalk | focus  # navigation may route over YOLOE-added pixels
         if self.tracker and (self.sobel or self.color):
-            t = time.perf_counter()
+            clk.start()
             rejected = out["tracked_anomaly"]
             out.update({"refined_sidewalk": sidewalk & ~rejected, "refined_focus": focus & ~rejected})
-            timing["refine_ms"] = 1000 * (time.perf_counter() - t)
+            clk.stop("refine_ms")
         elif self.color:
-            t = time.perf_counter()
+            clk.start()
             rejected = out["color_anomaly"] | out["anomaly"] if self.sobel else out["color_anomaly"]
             out.update({"refined_sidewalk": sidewalk & ~rejected, "refined_focus": focus & ~rejected})
-            timing["refine_ms"] = 1000 * (time.perf_counter() - t)
+            clk.stop("refine_ms")
         if self.side:
-            t = time.perf_counter()
-            out["navigation"] = navigation.navigate(out, self.side, self.camera_height)
+            clk.start()
+            last = getattr(self, "_nav_index", None)
+            gap = frame_index - last if frame_index is not None and last is not None and frame_index > last else 1
+            dt = gap / getattr(self, "camera_fps", cfg.NAV_CAMERA_FPS)
+            out["navigation"] = navigation.navigate(out, self.side, self.camera_height, self._nav_b, self.nav_planner,
+                                                    dt)
             out["corridor"] = extra_area
-            timing["navigation_ms"] = 1000 * (time.perf_counter() - t)
+            clk.stop("navigation_ms")
+        return out
+
+    def process(self, frame, frame_index=None, extra_area=None, shrink=False):
+        """frame: BGR image. Returns the sidewalk label mask, the focus area mask (expanded by YOLOE when it is on;
+        SegFormer's is then segformer_focus), the walkable mask (sidewalk | focus) and the latency, plus the
+        SobelTexture.verify, ColorDifference.verify and FeatureTracker.update results for the stages that are on. The
+        refined masks leave out what any stage rejected; with tracking on, that is the tracker's tracked_anomaly.
+        frame_index (camera frame number) lets the tracker scale its motion over dropped frames. latency_ms includes
+        every stage; timing_ms splits it by stage (wall time) and cpu_ms gives each stage's CPU time (all threads).
+        extra_area (optional boolean mask) is scored by the checks in addition to the focus area and its holes. With
+        side set, extra_area defaults to the user's forward bounding box (returned as corridor) and navigation.navigate()
+        runs last; its result is returned as navigation. shrink: the frame is a raw camera frame, shrunk with
+        camera_frame() inside the timed call (stage camera_ms), as the live loop does; the result is at the shrunk size."""
+        t0 = time.perf_counter()
+        clk = StageClock()
+        timing, cpu = clk.wall, clk.cpu
+        if shrink:
+            clk.start()
+            frame = camera_frame(frame)
+            clk.stop("camera_ms")
+        if self.side and extra_area is None:
+            h, w = frame.shape[:2]
+            if self._corridor is None or self._corridor.shape != (h, w):
+                self._corridor = navigation.user_corridor(h, w, self.camera_height)
+            extra_area = self._corridor
+        sidewalk = self.segment(frame, timing, cpu=cpu)
+        clk.start()
+        focus = self._largest_region(sidewalk)
+        out = {"sidewalk": sidewalk, "focus": focus}
+        clk.stop("masks_ms")
+        gate = self.yoloe.gate if self.yoloe and self.side else "off"  # the gate needs navigation's route
+        if gate != "off":
+            y, H = self.yoloe, focus.shape[0]
+
+            def trigger(nav):
+                cov = navigation.corridor_coverage(nav["safe"], extra_area, H) if y.gate_min_room > 0 else None
+                return navigation.gate_trigger(nav, H, y.gate_rule, cov, y.gate_min_room, y.last_lateral, y.gate_jump_m)
+        if gate == "retry":
+            first = None
+            if y.hold_left > 0:  # held on after a recent trigger: YOLOE directly, no first pass
+                y.hold_left -= 1
+                reason = "hold"
+                out.update(self._finish(frame, frame_index, sidewalk, focus, extra_area, clk, use_yoloe=True))
+            else:
+                # same frame: run without YOLOE; if SegFormer's route is not enough, roll the tracker back and rerun
+                snapshot = copy.deepcopy(self.tracker.__dict__) if self.tracker else None
+                first_clk = StageClock()
+                first = self._finish(frame, frame_index, sidewalk, focus, extra_area, first_clk, use_yoloe=False,
+                                     tick=False)
+                reason = trigger(first["navigation"])
+                if reason is None:  # keep the first pass and its stage times
+                    if y.memory is not None:
+                        y.memory.tick()  # once per frame, as expand() does
+                    out.update(first)
+                    timing.update(first_clk.wall)
+                    cpu.update(first_clk.cpu)
+                else:  # discard it: its time stays in the latency as one stage
+                    timing["gate_first_pass_ms"] = sum(first_clk.wall.values())
+                    cpu["gate_first_pass_ms"] = sum(first_clk.cpu.values())
+                    if snapshot is not None:
+                        self.tracker.__dict__.clear()
+                        self.tracker.__dict__.update(snapshot)
+                    out.update(self._finish(frame, frame_index, sidewalk, focus, extra_area, clk, use_yoloe=True))
+                    y.hold_left = y.gate_hold
+            out["yoloe_gate"] = {"mode": gate, "ran": reason is not None, "reason": reason,
+                                 "first_status": first["navigation"]["status"] if first else None,
+                                 "first_dest_row": navigation.dest_row(first["navigation"], H) if first else None}
+        else:
+            use = bool(self.yoloe) and (gate == "off" or self.yoloe.gate_next)
+            out.update(self._finish(frame, frame_index, sidewalk, focus, extra_area, clk, use_yoloe=use))
+            if gate == "previous":  # decided by the last frame's route: this frame's route sets the next frame's
+                reason = trigger(out["navigation"])
+                out["yoloe_gate"] = {"mode": gate, "ran": use, "reason": reason,
+                                     "first_status": out["navigation"]["status"],
+                                     "first_dest_row": navigation.dest_row(out["navigation"], H)}
+                y.gate_next = reason is not None
+        if self.side:  # the next frame's memory: this frame's carry() (a discarded gate pass never sets it)
+            self._nav_b = navigation.carry(out["navigation"])
+            self._nav_index = frame_index
+        if gate != "off" and out["navigation"]["destination"] is not None:
+            y.last_lateral = out["navigation"].get("lateral_m")  # the last route shown (for the jump trigger)
         out["latency_ms"] = round(1000 * (time.perf_counter() - t0), 1)
-        out["timing_ms"] = {k: round(v, 2) for k, v in timing.items()}  # per stage, measured around each call
+        out["timing_ms"] = {k: round(v, 2) for k, v in timing.items()}  # wall time per stage, measured around each call
+        out["cpu_ms"] = {k: round(v, 2) for k, v in cpu.items()}  # CPU time per stage (all threads)
+        if shrink:
+            out["shrunk_frame"] = frame  # the shrunk frame the result belongs to
         return out
 
 
@@ -365,6 +516,8 @@ def main():
     ap.add_argument("--sobel", action=argparse.BooleanOptionalAction, default=cfg.SOBEL_ENABLED, help="run the Sobel texture check")
     ap.add_argument("--sobel-window", type=int, nargs=2, default=WINDOW, metavar=("W", "H"), help="sliding-window width and height in pixels, odd")
     ap.add_argument("--sobel-threshold", type=float, default=THRESHOLD, help="spreads above normal texture before a pixel is rejected")
+    ap.add_argument("--parallel-checks", action=argparse.BooleanOptionalAction, default=PARALLEL_CHECKS,
+                    help="run the Sobel and colour checks in two threads (identical output)")
     add_model_in_arg(ap)
     add_color_args(ap)
     add_tracking_args(ap)
@@ -372,6 +525,8 @@ def main():
     ap.add_argument("--navigation", action=argparse.BooleanOptionalAction, default=cfg.NAVIGATION_ENABLED,
                     help="plan the route to the destination (needs --sobel or --color and --tracking)")
     ap.add_argument("--side", choices=("left", "right"), default=cfg.NAV_SIDE, help="side-of-street flag for navigation")
+    ap.add_argument("--nav-planner", default=navigation.PLANNER, choices=("astar", "dp", "jps", "greedy", "beam", "medial"),
+                    help="route planner: astar (centre-column destinations) or a nav_planners.py planner (Point C anywhere safe)")
     ap.add_argument("--camera-height", type=float, default=navigation.CAMERA_HEIGHT_M,
                     help="camera height above ground in metres, for the user's 20 in width")
     ap.add_argument("--show", action="store_true", help="show the debug panel live, q quits (needs --sobel or --color)")
@@ -384,7 +539,8 @@ def main():
                             color_check(args), track, side=args.side if args.navigation and track else None,
                             camera_height=args.camera_height, model_in=args.model_in, model=args.model,
                             walkable=args.walkable, fp16=args.fp16, yoloe=yoloe_check(args),
-                            min_walk_prob=args.min_walk_prob)
+                            min_walk_prob=args.min_walk_prob, parallel_checks=args.parallel_checks,
+                            nav_planner=args.nav_planner)
     writer = None
     is_dir = os.path.isdir(args.source)
     fps = DIR_SOURCE_FPS  # dataset_flip frames are about one walking step apart (simulate_sidewalk.FPS)

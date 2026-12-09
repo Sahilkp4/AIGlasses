@@ -1,0 +1,203 @@
+{
+  "video_window_s": [
+    487.0,
+    600.0
+  ],
+  "mode": "live",
+  "camera_fps": 10.0,
+  "playback_speed": 1.0,
+  "frame_budget_ms": 100.0,
+  "latency_ms": {
+    "mean": 376.31,
+    "std": 6.0,
+    "p50": 376.8,
+    "p90": 382.9,
+    "p95": 383.6,
+    "p99": 385.9,
+    "max": 414.8,
+    "min": 364.1
+  },
+  "latency_over_budget_pct": 100.0,
+  "latency_over_100ms_pct": 100.0,
+  "capture_to_result_ms": {
+    "mean": 427.08,
+    "p50": 428.34,
+    "p95": 472.95,
+    "max": 480.79
+  },
+  "capture_to_display_ms": {
+    "mean": 427.08,
+    "p95": 472.95,
+    "max": 480.79
+  },
+  "display_age_ms": {
+    "mean": 615.2,
+    "max": 871.1
+  },
+  "frames": 1129,
+  "processed": 301,
+  "dropped_pct": 73.3,
+  "longest_drop_run": 3,
+  "update_hz": 2.66,
+  "sustainable_fps": {
+    "at_mean_latency": 2.66,
+    "at_p95_latency": 2.61
+  },
+  "duty_cycle_pct": 100.0,
+  "pickup_delay_ms": {
+    "mean": 50.76,
+    "p95": 95.36,
+    "max": 99.52
+  },
+  "drift_ms": {
+    "first_20pct_mean": 371.8,
+    "last_20pct_mean": 380.4
+  },
+  "stages_ms": {
+    "preprocess_ms": {
+      "mean": 2.34,
+      "p95": 2.86,
+      "share_pct": 0.6
+    },
+    "inference_ms": {
+      "mean": 312.02,
+      "p95": 316.85,
+      "share_pct": 82.9,
+      "cpu_mean": 20.06,
+      "cpu_wall_ratio": 0.06,
+      "kind": "waits (GPU / threads)"
+    },
+    "postprocess_ms": {
+      "mean": 52.88,
+      "p95": 55.96,
+      "share_pct": 14.1
+    },
+    "masks_ms": {
+      "mean": 0.5,
+      "p95": 0.55,
+      "share_pct": 0.1,
+      "cpu_mean": 2.49,
+      "cpu_wall_ratio": 4.98,
+      "kind": "CPU, multi-threaded"
+    },
+    "checks_ms": {
+      "mean": 4.12,
+      "p95": 5.76,
+      "share_pct": 1.1,
+      "cpu_mean": 7.12,
+      "cpu_wall_ratio": 1.73,
+      "kind": "CPU, multi-threaded"
+    },
+    "tracking_ms": {
+      "mean": 1.23,
+      "p95": 1.72,
+      "share_pct": 0.3,
+      "cpu_mean": 2.17,
+      "cpu_wall_ratio": 1.76,
+      "kind": "CPU, multi-threaded"
+    },
+    "refine_ms": {
+      "mean": 0.04,
+      "p95": 0.05,
+      "share_pct": 0.0,
+      "cpu_mean": 0.04,
+      "cpu_wall_ratio": 1.02,
+      "kind": "CPU"
+    },
+    "navigation_ms": {
+      "mean": 2.66,
+      "p95": 3.49,
+      "share_pct": 0.7,
+      "cpu_mean": 2.65,
+      "cpu_wall_ratio": 1.0,
+      "kind": "CPU"
+    },
+    "unaccounted": {
+      "mean": 0.52,
+      "p95": 0.7,
+      "share_pct": 0.1
+    }
+  },
+  "sim_overhead_ms": {
+    "mean": 0.88,
+    "max": 4.16
+  },
+  "cpu": {
+    "ms_per_processed_frame": 34.6,
+    "utilisation_pct_of_one_core": 9.2
+  },
+  "gpu_memory_mb": {
+    "mean": 85.0,
+    "max": 85.0
+  },
+  "navigation_status": {
+    "ok": 205,
+    "no_path": 56,
+    "no_destination": 40
+  },
+  "destination_row": {
+    "R1": 202,
+    "R2": 3
+  },
+  "unsafe_routes": {
+    "total": 0,
+    "only_start_footprint": 0,
+    "crosses_unsafe_ground": 0
+  },
+  "path": {
+    "route_pct": 68.5,
+    "reach_r2_pct": 1.1,
+    "no_route_runs": {
+      "count": 21,
+      "longest_frames": 180,
+      "longest_s": 18.0,
+      "mean_frames": 16.95,
+      "frames_in_runs_of_3_plus": 356
+    },
+    "steer_changes_per_min": 14.3,
+    "lateral_jump_m": {
+      "mean": 0.168,
+      "p95": 0.751
+    },
+    "dest_jump_px": {
+      "mean": 55.748,
+      "p95": 195.329
+    },
+    "corridor_walkable": {
+      "r1": 0.652,
+      "r2": 0.04
+    }
+  },
+  "sobel_ms": {
+    "mean": 4.07,
+    "p95": 5.72
+  },
+  "color_ms": {
+    "mean": 2.28,
+    "p95": 3.27
+  },
+  "color_objects": 496,
+  "variant": "dinov2_s",
+  "label": "Meta DINOv2 ViT-S/14 ADE20K",
+  "load_s": 0.8,
+  "cold_start_ms": 556.3,
+  "recorded_fps": 10.0,
+  "bench": {
+    "idle": "busy",
+    "allow_unplugged": false,
+    "power": {
+      "power_source": "mains",
+      "battery_pct": "100%",
+      "low_power_mode": false,
+      "thermal_warnings": []
+    },
+    "problems": [],
+    "controlled": true,
+    "caffeinate": true,
+    "threads": {
+      "torch": 4,
+      "opencv": 10
+    },
+    "qos_user_interactive": true
+  }
+}

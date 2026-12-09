@@ -1,0 +1,218 @@
+{
+  "live": {
+    "iou": 0.601,
+    "precision": 0.7913,
+    "recall": 0.7143,
+    "f1": 0.7508
+  },
+  "processed_no_lag": {
+    "iou": 0.7824,
+    "precision": 0.9269,
+    "recall": 0.8338,
+    "f1": 0.8779
+  },
+  "raw_model_baseline": {
+    "iou": 0.7895,
+    "precision": 0.8906,
+    "recall": 0.8743,
+    "f1": 0.8824
+  },
+  "focus_coverage_near_field": 0.858,
+  "mode": "live",
+  "camera_fps": 10.0,
+  "playback_speed": 5.0,
+  "frame_budget_ms": 100.0,
+  "latency_ms": {
+    "mean": 365.1,
+    "std": 2.73,
+    "p50": 365.3,
+    "p90": 367.8,
+    "p95": 368.66,
+    "p99": 370.39,
+    "max": 380.7,
+    "min": 359.5
+  },
+  "latency_over_budget_pct": 100.0,
+  "latency_over_100ms_pct": 100.0,
+  "capture_to_result_ms": {
+    "mean": 413.92,
+    "p50": 412.29,
+    "p95": 459.29,
+    "max": 465.14
+  },
+  "capture_to_display_ms": {
+    "mean": 413.92,
+    "p95": 459.29,
+    "max": 465.14
+  },
+  "display_age_ms": {
+    "mean": 596.3,
+    "max": 832.5
+  },
+  "frames": 600,
+  "processed": 165,
+  "dropped_pct": 72.5,
+  "longest_drop_run": 3,
+  "update_hz": 2.74,
+  "sustainable_fps": {
+    "at_mean_latency": 2.74,
+    "at_p95_latency": 2.71
+  },
+  "duty_cycle_pct": 100.0,
+  "pickup_delay_ms": {
+    "mean": 48.82,
+    "p95": 93.34,
+    "max": 99.51
+  },
+  "drift_ms": {
+    "first_20pct_mean": 364.7,
+    "last_20pct_mean": 365.5
+  },
+  "stages_ms": {
+    "preprocess_ms": {
+      "mean": 2.28,
+      "p95": 2.43,
+      "share_pct": 0.6
+    },
+    "inference_ms": {
+      "mean": 303.11,
+      "p95": 304.38,
+      "share_pct": 83.0,
+      "cpu_mean": 19.8,
+      "cpu_wall_ratio": 0.07,
+      "kind": "waits (GPU / threads)"
+    },
+    "postprocess_ms": {
+      "mean": 50.78,
+      "p95": 51.05,
+      "share_pct": 13.9
+    },
+    "masks_ms": {
+      "mean": 0.49,
+      "p95": 0.57,
+      "share_pct": 0.1,
+      "cpu_mean": 2.47,
+      "cpu_wall_ratio": 5.04,
+      "kind": "CPU, multi-threaded"
+    },
+    "checks_ms": {
+      "mean": 3.9,
+      "p95": 6.0,
+      "share_pct": 1.1,
+      "cpu_mean": 6.57,
+      "cpu_wall_ratio": 1.68,
+      "kind": "CPU, multi-threaded"
+    },
+    "tracking_ms": {
+      "mean": 1.04,
+      "p95": 1.46,
+      "share_pct": 0.3,
+      "cpu_mean": 1.95,
+      "cpu_wall_ratio": 1.87,
+      "kind": "CPU, multi-threaded"
+    },
+    "refine_ms": {
+      "mean": 0.04,
+      "p95": 0.04,
+      "share_pct": 0.0,
+      "cpu_mean": 0.04,
+      "cpu_wall_ratio": 1.01,
+      "kind": "CPU"
+    },
+    "navigation_ms": {
+      "mean": 2.95,
+      "p95": 4.09,
+      "share_pct": 0.8,
+      "cpu_mean": 2.95,
+      "cpu_wall_ratio": 1.0,
+      "kind": "CPU"
+    },
+    "unaccounted": {
+      "mean": 0.51,
+      "p95": 0.63,
+      "share_pct": 0.1
+    }
+  },
+  "sim_overhead_ms": {
+    "mean": 1.05,
+    "max": 4.75
+  },
+  "cpu": {
+    "ms_per_processed_frame": 33.8,
+    "utilisation_pct_of_one_core": 9.3
+  },
+  "gpu_memory_mb": {
+    "mean": 85.0,
+    "max": 85.0
+  },
+  "navigation_status": {
+    "ok": 107,
+    "no_path": 47,
+    "no_destination": 11
+  },
+  "destination_row": {
+    "R1": 22,
+    "R2": 85
+  },
+  "unsafe_routes": {
+    "total": 0,
+    "only_start_footprint": 0,
+    "crosses_unsafe_ground": 0
+  },
+  "path": {
+    "route_pct": 64.3,
+    "reach_r2_pct": 51.5,
+    "no_route_runs": {
+      "count": 15,
+      "longest_frames": 90,
+      "longest_s": 45.0,
+      "mean_frames": 14.27,
+      "frames_in_runs_of_3_plus": 214
+    },
+    "steer_changes_per_min": 2.4,
+    "lateral_jump_m": {
+      "mean": 0.047,
+      "p95": 0.156
+    },
+    "dest_jump_px": {
+      "mean": 30.92,
+      "p95": 116.277
+    },
+    "corridor_walkable": {
+      "r1": 0.749,
+      "r2": 0.559
+    }
+  },
+  "sobel_ms": {
+    "mean": 3.85,
+    "p95": 5.95
+  },
+  "color_ms": {
+    "mean": 2.11,
+    "p95": 3.13
+  },
+  "color_objects": 273,
+  "variant": "dinov2_s",
+  "label": "Meta DINOv2 ViT-S/14 ADE20K",
+  "load_s": 1.1,
+  "cold_start_ms": 586.8,
+  "recorded_fps": 2.0,
+  "bench": {
+    "idle": "busy",
+    "allow_unplugged": false,
+    "power": {
+      "power_source": "mains",
+      "battery_pct": "100%",
+      "low_power_mode": false,
+      "thermal_warnings": []
+    },
+    "problems": [],
+    "controlled": true,
+    "caffeinate": true,
+    "threads": {
+      "torch": 4,
+      "opencv": 10
+    },
+    "qos_user_interactive": true
+  }
+}

@@ -1,6 +1,9 @@
 """Mine vs DINOv2 ViT-S/14 ADE20K on the unlabelled Aria walk (data/Aria, 0:30-2:30, the sidewalk section).
 
-Same live replay as simulate_sidewalk.py --source: the video's own 10 FPS camera, newest frame wins, frames at 960x720.
+Same live replay as simulate_sidewalk.py --source (live_replay.run_live): the video's own 10 FPS camera by default
+(--fps picks every n-th video frame for a slower camera; --playback-speed, --camera-res, --capture-latency-ms,
+--display-latency-ms, --back-to-back and --latency-target-ms as in simulate_sidewalk.py), newest frame wins, frames at
+960x720. Each summary.json carries the full live_replay performance, memory and hardware sections.
 Each front end feeds the rest of the pipeline exactly as in compare_front_ends.py (YOLOE expansion on for mine, off for
 DINOv2). Aria has no labels, so there is no IoU. Each model is judged on:
   near_walkable   share of the near field (bottom 40% of the frame) that the final mask marks walkable, live
@@ -20,7 +23,6 @@ import argparse
 import csv
 import json
 import os
-import resource
 import subprocess
 import sys
 import time
@@ -33,7 +35,8 @@ import navigation
 import simulate_sidewalk
 from compare_front_ends import (FRONT_ENDS, LABELS, FrontEndNavigator, MineNavigator, pipeline_args)
 from feature_tracking import DEFAULT_BAND_PX, tracker
-from simulate_sidewalk import FPS, RSS_UNIT, WARMUP, evaluate_walk, load_video, run_live, unpack
+import live_replay
+from simulate_sidewalk import LiveView, evaluate_walk, load_video, run_live, unpack
 from sidewalk_system import color_check, yoloe_check
 from sobel_texture import SobelTexture
 
@@ -50,15 +53,20 @@ def near_share(mask):
     return float(mask[int(h * NEAR):].mean())
 
 
-def run_variant(variant, device):
+def run_variant(variant, device, cam):
+    """cam: the live_replay camera options (--fps picks every n-th video frame; --playback-speed, --camera-res, ...)."""
     out = f"{OUT}/{variant}"
     os.makedirs(out, exist_ok=True)
-    print(f"[{variant}] loading {SOURCE} {START:g}-{END:g} s...")
-    frames, slots, n_slots, fps, t0, repeats = load_video(SOURCE, START, END)
+    cap = cv2.VideoCapture(SOURCE)
+    vfps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    cap.release()
+    step = live_replay.frame_step(cam.fps, vfps, "the video") if cam.fps else 1
+    print(f"[{variant}] loading {SOURCE} {START:g}-{END:g} s (every {step} video frames)...")
+    frames, slots, n_slots, fps, t0, repeats = load_video(SOURCE, START, END, step, camera_res=cam.camera_res)
     print(f"[{variant}] {len(frames)} frames at {frames[0].shape[1]}x{frames[0].shape[0]}, {fps:g} FPS camera")
 
     a = pipeline_args(["--device", device])
-    a.forward_px = [v * FPS / fps for v in DEFAULT_BAND_PX]  # per camera frame, as simulate_sidewalk does for a video
+    a.forward_px = live_replay.scaled_forward_px(DEFAULT_BAND_PX, fps)  # per camera frame
     track = tracker(a)
     sobel = SobelTexture(a.sobel_window, a.sobel_threshold)
     color = color_check(a)
@@ -74,19 +82,24 @@ def run_variant(variant, device):
         classes = front.classes
     load_s = round(time.perf_counter() - t, 1)
     road = classes.index("road")
+    rss_after_load = live_replay.rss_peak_mb()
+    hardware = {"machine": live_replay.machine_info(device), "model_load_s": load_s,
+                "cold_start_ms": live_replay.cold_start_ms(nav, frames[0])}
 
-    for img in frames[:WARMUP]:
-        nav.process(img)
-    nav.tracker.reset()
-    if nav.yoloe and nav.yoloe.memory:
-        nav.yoloe.memory.reset()
-    print(f"[{variant}] playing {n_slots / fps:.1f}s at {fps:g} FPS on {device}...")
-    cpu0 = time.process_time()
-    results = run_live(nav, frames, slots, fps, n_slots)
-    cpu_ms = 1000 * (time.process_time() - cpu0)
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / RSS_UNIT
+    live_replay.warmup(nav, frames)
+    live_replay.warn_playback(cam.playback_speed)
+    print(f"[{variant}] playing {'back to back' if cam.back_to_back else f'{n_slots / fps / cam.playback_speed:.1f}s'} "
+          f"at {fps:g} FPS (playback x{cam.playback_speed:g}) on {device}...")
+    run = run_live(nav, frames, slots, fps, n_slots, speed=cam.playback_speed, capture_ms=cam.capture_latency_ms,
+                   back_to_back=cam.back_to_back, device=device)
+    results = run["results"]
+    peak_rss = live_replay.rss_peak_mb()  # before the FLOP count and scoring load anything
+    hardware["compute"] = live_replay.compute_profile(nav, LiveView(frames)[0])
 
-    s, rows = evaluate_walk(NAME, frames, slots, n_slots, None, results, fps, device, True, out, t0=t0)
+    s, rows = evaluate_walk(NAME, LiveView(frames), slots, n_slots, None, run, fps, device, True, out, t0=t0,
+                            speed=cam.playback_speed, target_ms=cam.latency_target_ms,
+                            display_ms=cam.display_latency_ms, profile=hardware["compute"],
+                            back_to_back=cam.back_to_back)
     by_frame = {r["frame"]: r for r in results}
     live_w, fe_w, rd = [], [], []
     for row in rows:
@@ -108,8 +121,10 @@ def run_variant(variant, device):
     s["frames_with_walkable_live_pct"] = round(100 * float(np.mean(np.array(live_w) > 0.01)), 1)
     inf = np.array([r["timing_ms"].get("inference_ms", 0) for r in results])
     s["front_end_inference_ms"] = {"mean": round(float(inf.mean()), 1), "p95": round(float(np.percentile(inf, 95)), 1)}
-    s["cpu"] = {"ms_per_processed_frame": round(cpu_ms / len(results), 1), "peak_rss_mb": round(peak)}
-    s.update({"variant": variant, "label": LABELS[variant], "device": device, "load_s": load_s, "fps": fps,
+    s["memory"] = live_replay.memory_summary(rss_after_load, frames, peak_rss)
+    s["cpu"]["peak_rss_mb"] = s["memory"]["rss_peak_mb"]
+    s["hardware"] = hardware
+    s.update({"variant": variant, "label": LABELS[variant], "device": device, "load_s": load_s, "fps": fps, "frame_step": step,
               "encoder_repeats_left_out": repeats})
     json.dump(s, open(f"{out}/summary.json", "w"), indent=2)
     with open(f"{out}/per_frame.csv", "w", newline="") as f:
@@ -124,7 +139,7 @@ def run_variant(variant, device):
 def summarize():
     comp = [json.load(open(f"{OUT}/{v}/summary.json")) for v in VARIANTS]
     lines = ["# Mine vs DINOv2 ViT-S ADE20K: Aria walk 1, 0:30-2:30 (unlabelled)", "",
-             f"Live at the video's {comp[0]['fps']:g} FPS camera, frames at 960x720. No labels, so no IoU: the near "
+             f"Live at a {comp[0]['fps']:g} FPS camera, frames at 960x720. No labels, so no IoU: the near "
              f"field is the bottom {100 * (1 - NEAR):.0f}% of the frame, which is walkway for most of this section.", "",
              "| | " + " | ".join(c["label"] for c in comp) + " |", "|---|" + "---|" * len(comp)]
     def row(name, f):
@@ -138,6 +153,8 @@ def summarize():
     row("Near field called road (ADE argmax)", lambda c: f"{100 * c['near_road']:.1f}%")
     row("Frames with any walkable area (>1% near field)", lambda c: f"{c['frames_with_walkable_live_pct']}%")
     row("Route status", lambda c: ", ".join(f"{k} {v}" for k, v in sorted(c["navigation_status"].items(), key=lambda kv: -kv[1])))
+    row("Sustainable rate (1000 / mean, p95 latency)",
+        lambda c: f"{c['sustainable_fps']['at_mean_latency']} / {c['sustainable_fps']['at_p95_latency']} FPS" if "sustainable_fps" in c else "-")
     row("Peak RSS", lambda c: f"{c['cpu']['peak_rss_mb']} MB")
     open(f"{OUT}/comparison.md", "w").write("\n".join(lines) + "\n")
     json.dump(comp, open(f"{OUT}/comparison.json", "w"), indent=2)
@@ -150,7 +167,8 @@ def side_by_side(comp, scale=1.0):
     fps = caps[0].get(cv2.CAP_PROP_FPS)
     w, h = int(caps[0].get(cv2.CAP_PROP_FRAME_WIDTH) * scale), int(caps[0].get(cv2.CAP_PROP_FRAME_HEIGHT) * scale)
     top, bar = 34, 30
-    title = "Mine vs DINOv2 ViT-S/14 ADE20K - Aria walk 1, 0:30-2:30 (unlabelled), live at 10 FPS"
+    title = (f"Mine vs DINOv2 ViT-S/14 ADE20K - Aria walk 1, 0:30-2:30 (unlabelled), live at {comp[0]['fps']:g} FPS"
+             + (f" (playback x{comp[0]['playback_speed']:g})" if comp[0].get("playback_speed", 1) != 1 else ""))
     writer = cv2.VideoWriter(f"{OUT}/aria_mine_vs_dinov2_s.mp4", cv2.VideoWriter_fourcc(*"avc1"), fps,
                              (w * len(caps), top + bar + h))
     while True:
@@ -174,18 +192,26 @@ def side_by_side(comp, scale=1.0):
 
 
 def main():
+    global OUT, START, END
     ap = argparse.ArgumentParser()
     ap.add_argument("--variant", choices=VARIANTS)
     ap.add_argument("--device", default="mps" if torch.backends.mps.is_available() else "cpu")
     ap.add_argument("--summarize", action="store_true")
+    ap.add_argument("--out", default=OUT)
+    ap.add_argument("--start", type=float, default=START, help="window start, seconds")
+    ap.add_argument("--end", type=float, default=END, help="window end, seconds")
+    live_replay.add_camera_args(ap)
     args = ap.parse_args()
+    OUT, START, END = args.out, args.start, args.end
     os.makedirs(OUT, exist_ok=True)
     if args.variant:
-        run_variant(args.variant, args.device)
+        run_variant(args.variant, args.device, args)
         return
     if not args.summarize:
         for v in VARIANTS:  # one process each: fresh GPU state and a meaningful peak RSS
-            if subprocess.run([sys.executable, os.path.abspath(__file__), "--variant", v, "--device", args.device]).returncode:
+            if subprocess.run([sys.executable, os.path.abspath(__file__), "--variant", v, "--device", args.device,
+                               "--out", OUT, "--start", str(START), "--end", str(END)]
+                              + live_replay.camera_cli(args)).returncode:
                 raise SystemExit(f"[{v}] failed")
     summarize()
 

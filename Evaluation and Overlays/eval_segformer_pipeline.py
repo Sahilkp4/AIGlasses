@@ -47,16 +47,16 @@ class FrontEnd(SidewalkNavigator):
 
     mode = "current"
 
-    def segment(self, frame, timing=None):
-        t0 = time.perf_counter()
+    def segment(self, frame, timing=None, road_prob=None, walk_prob=None, cpu=None):
+        t0, c0 = time.perf_counter(), time.process_time()
         h, w = frame.shape[:2]
         x = self._preprocess(frame, (MODEL_IN, MODEL_IN) if self.mode == "current" else NEW_IN)
         self._sync()
-        t1 = time.perf_counter()
+        t1, c1 = time.perf_counter(), time.process_time()
         with torch.no_grad():
             lg = self.model(pixel_values=x).logits
             self._sync()
-            t2 = time.perf_counter()
+            t2, c2 = time.perf_counter(), time.process_time()
             if self.mode == "current":
                 cls = F.interpolate(lg.argmax(1, keepdim=True).float(), size=(h, w), mode="nearest")[0, 0]
                 out = np.isin(cls.cpu().numpy().astype(np.uint8), self.sidewalk_ids)
@@ -65,6 +65,9 @@ class FrontEnd(SidewalkNavigator):
         if timing is not None:
             timing.update({"preprocess_ms": 1000 * (t1 - t0), "inference_ms": 1000 * (t2 - t1),
                            "postprocess_ms": 1000 * (time.perf_counter() - t2)})
+        if cpu is not None:
+            cpu.update({"preprocess_ms": 1000 * (c1 - c0), "inference_ms": 1000 * (c2 - c1),
+                        "postprocess_ms": 1000 * (time.process_time() - c2)})
         return out
 
 

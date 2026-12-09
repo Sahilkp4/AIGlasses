@@ -9,17 +9,25 @@ the previous frame (left) and the current frame (right) side by side.
 
   python3 "Evaluation and Overlays/render_tracking.py"                      # frames 1-23 -> runs/tracking_review/
 Writes frame_NNNN.png per frame plus review_F-L.mp4 (H.264, QuickTime) and review_F-L.webm (VP8, plays in VS Code and
-browsers, which lack H.264). Videos run at VIDEO_FPS with each review frame held for 1 / --fps seconds, since some
-players mishandle a 1 FPS stream.
+browsers, which lack H.264). Videos run at VIDEO_FPS with each review frame held for 1 / --review-fps seconds,
+since some players mishandle a 1 FPS stream.
+
+Camera (live_replay.add_render_args): --fps is the camera rate (2 or a divisor: every 2/F-th frame, and the tracker's
+per-frame motion is scaled to match). Frames come through the live image path (full decode + camera_frame). --live
+plays them as a live camera (live_replay.run_live): frames that arrive while the model is busy are dropped (the
+tracker then sees the real gap), panels are drawn off the camera clock, and the videos show at every camera frame the
+newest finished result with a LIVE / STALE bar, in real time by default; performance.json gets the timings. Not with
+--angles (its trackers share one segmentation).
   python3 "Evaluation and Overlays/render_tracking.py" --first 1 --last 60
   python3 "Evaluation and Overlays/render_tracking.py" --angles 60 105      # side by side: current frame under each DOWN_ANGLE_DEG
                                                   # -> runs/tracking_review_angles/
   python3 "Evaluation and Overlays/render_tracking.py" --arrows             # previous boxes with an arrow to the box each matched
                                                   # -> runs/tracking_arrows/
-  python3 "Evaluation and Overlays/render_tracking.py" --current --last 600 --fps 2   # only this frame's tracked boxes, at the camera rate
+  python3 "Evaluation and Overlays/render_tracking.py" --current --last 600 --review-fps 2   # only this frame's tracked boxes, at the camera rate
                                                   # -> runs/tracking_current/ (JPEG stills)
   python3 "Evaluation and Overlays/render_tracking.py" --status             # every tracked box by status, coasting and discarded included
                                                   # -> runs/tracking_status/ (JPEG stills)
+  python3 "Evaluation and Overlays/render_tracking.py" --status --live --fps 1 --last 120   # live at a 1 FPS camera
 
 --arrows view: left is the previous frame with its boxes (white, dashed if coasting). Right is the current frame with
 the same previous boxes in white, this frame's boxes (yellow tentative, red guaranteed, labelled id:streak), and an
@@ -41,7 +49,8 @@ import numpy as np
 from color_difference import ColorDifference
 from eval_sidewalk import EVAL_H, EVAL_W
 import feature_tracking
-from feature_tracking import (N_COLUMNS, N_REGIONS, FeatureTracker, cell_text, column_lefts, draw_tracks,
+import live_replay
+from feature_tracking import (DEFAULT_BAND_PX, N_COLUMNS, N_REGIONS, FeatureTracker, cell_text, column_lefts, draw_tracks,
                               motion_text, region_tops)
 from sidewalk_system import SidewalkNavigator
 from sobel_texture import SobelTexture
@@ -158,40 +167,44 @@ def arrows_view(frame, r, prev_tracks):
     return np.vstack([out, strip])
 
 
-def render_arrows(args, paths, videos):
-    """Full model (segmentation, Sobel, colour, tracking): previous frame left, arrows view right."""
-    nav = SidewalkNavigator(None, SobelTexture(), ColorDifference(), FeatureTracker())
-    prev, prev_tracks = None, []
-    for k, path in enumerate(paths):
-        n = args.first + k
-        frame = cv2.resize(cv2.imread(path, cv2.IMREAD_REDUCED_COLOR_4), (EVAL_W, EVAL_H))
-        r = nav.process(frame, n - 1)
-        right = arrows_view(frame, r, prev_tracks)
-        if prev is None:
+def make_nav(fps, tracking=True):
+    """The full model as the review modes use it (segmentation, Sobel, colour, tracking; no YOLOE), with the tracker's
+    per-frame motion scaled to the camera rate."""
+    tr = FeatureTracker(default_forward=live_replay.scaled_forward_px(DEFAULT_BAND_PX, fps)) if tracking else None
+    return SidewalkNavigator(None, SobelTexture(), ColorDifference(), tr)
+
+
+def arrows_mode(args, frames, nums):
+    """Previous processed frame left, arrows view right."""
+    st = {"prev": None, "tracks": [], "n": None}
+
+    def draw(r):
+        frame, n = live_replay.shown_frame(r, frames), nums[r["frame"]]
+        right = arrows_view(frame, r, st["tracks"])
+        if st["prev"] is None:
             left = np.zeros_like(frame)
             text(left, "no previous frame", (10, 60))
         else:
-            left = prev.copy()
-            for t in prev_tracks:
+            left = st["prev"].copy()
+            for t in st["tracks"]:
                 _box(left, t["box"], PREV_COLOR, t["coasting"])
-            text(left, f"frame {n - 1}: its boxes (white, dashed = coasting)", (10, 20))
+            text(left, f"frame {st['n']}: its boxes (white, dashed = coasting)", (10, 20))
         print(f"frame {n}: " + header(right, r, n))
-        left = np.vstack([left, np.zeros((LEGEND_H, EVAL_W, 3), np.uint8)])
-        panel = np.hstack([left, np.full((EVAL_H + LEGEND_H, 6, 3), 255, np.uint8), right])
+        left = np.vstack([left, np.zeros((LEGEND_H, left.shape[1], 3), np.uint8)])
+        panel = np.hstack([left, np.full((left.shape[0], 6, 3), 255, np.uint8), right])
         cv2.imwrite(f"{args.out}/frame_{n:04d}.png", panel)
-        videos.write(panel)
-        prev, prev_tracks = frame, r["tracks"]
+        st.update(prev=frame, tracks=r["tracks"], n=n)
+        return panel
+    return draw, None
 
 
-def render_current(args, paths, videos):
-    """Full model; each frame with only its current boxes from the tracker: yellow tentative, red guaranteed, labelled
-    id:streak. Previous, coasting and discarded boxes are not drawn."""
-    nav = SidewalkNavigator(None, SobelTexture(), ColorDifference(), FeatureTracker())
+def current_mode(args, frames, nums):
+    """Each frame with only its current boxes from the tracker: yellow tentative, red guaranteed, labelled id:streak.
+    Previous, coasting and discarded boxes are not drawn."""
     counts = {"tentative": 0, "guaranteed": 0}
-    for k, path in enumerate(paths):
-        n = args.first + k
-        frame = cv2.resize(cv2.imread(path, cv2.IMREAD_REDUCED_COLOR_4), (EVAL_W, EVAL_H))
-        r = nav.process(frame, n - 1)
+
+    def draw(r):
+        frame, n = live_replay.shown_frame(r, frames), nums[r["frame"]]
         out = frame.copy()
         current = [t for t in r["tracks"] if not t["coasting"]]
         for t in sorted(current, key=lambda t: t["state"] == "guaranteed"):  # guaranteed drawn on top
@@ -202,27 +215,25 @@ def render_current(args, paths, videos):
         n_g = sum(t["state"] == "guaranteed" for t in current)
         text(out, f"frame {n}   {len(current) - n_g} tentative, {n_g} guaranteed   "
                   f"motion {motion_text(r)}", (10, 20))
-        strip = np.zeros((LEGEND_H, EVAL_W, 3), np.uint8)
+        strip = np.zeros((LEGEND_H, out.shape[1], 3), np.uint8)
         text(strip, "current tentative (id:streak)", (10, LEGEND_H - 10), feature_tracking.TENTATIVE_COLOR, 0.42)
         text(strip, "current guaranteed (id:streak)", (260, LEGEND_H - 10), feature_tracking.GUARANTEED_COLOR, 0.42)
         panel = np.vstack([out, strip])
         cv2.imwrite(f"{args.out}/frame_{n:04d}.jpg", panel, [cv2.IMWRITE_JPEG_QUALITY, 90])
-        videos.write(panel)
         if n % 50 == 0:
-            print(f"frame {n}/{args.first + len(paths) - 1}", flush=True)
-    return counts
+            print(f"frame {n}/{nums[-1]}", flush=True)
+        return panel
+    return draw, counts
 
 
-def render_status(args, paths, videos):
-    """Full model; every box the tracker holds after each frame, by status: yellow tentative, red guaranteed (both
-    matched or new this frame), dashed red coasting (guaranteed, unmatched, still cut from the walkable area), orange
-    discarded by the size check this frame (given back). Flags are tinted underneath."""
-    nav = SidewalkNavigator(None, SobelTexture(), ColorDifference(), FeatureTracker())
+def status_mode(args, frames, nums):
+    """Every box the tracker holds after each frame, by status: yellow tentative, red guaranteed (both matched or new
+    this frame), dashed red coasting (guaranteed, unmatched, still cut from the walkable area), orange discarded by the
+    size check this frame (given back). Flags are tinted underneath."""
     counts = {"tentative": 0, "guaranteed": 0, "coasting": 0, "discarded": 0}
-    for k, path in enumerate(paths):
-        n = args.first + k
-        frame = cv2.resize(cv2.imread(path, cv2.IMREAD_REDUCED_COLOR_4), (EVAL_W, EVAL_H))
-        r = nav.process(frame, n - 1)
+
+    def draw(r):
+        frame, n = live_replay.shown_frame(r, frames), nums[r["frame"]]
         out = frame.copy()
         tint = out.copy()
         tint[r["anomaly"]] = (255, 0, 255)
@@ -253,7 +264,7 @@ def render_status(args, paths, videos):
         text(out, f"vote: {v['support']} of {v['voters']} voters, weight {v.get('weight', 0)}   "
                   f"matches {sum(m['ok'] for m in r['track_matches'])} ok, {r['track_lost']} rejected, "
                   f"{r.get('track_backward', 0)} off-direction", (10, 58), scale=0.42)
-        strip = np.zeros((LEGEND_H, EVAL_W, 3), np.uint8)
+        strip = np.zeros((LEGEND_H, out.shape[1], 3), np.uint8)
         x = 10
         for label, color in (("tentative (id:streak)", feature_tracking.TENTATIVE_COLOR),
                              ("guaranteed", feature_tracking.GUARANTEED_COLOR),
@@ -264,13 +275,53 @@ def render_status(args, paths, videos):
             x += 16 + cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)[0][0]
         panel = np.vstack([out, strip])
         cv2.imwrite(f"{args.out}/frame_{n:04d}.jpg", panel, [cv2.IMWRITE_JPEG_QUALITY, 90])
-        videos.write(panel)
         print(f"frame {n}: " + ", ".join(f"{c} {s}" for s, c in frame_counts.items())
               + f", split {r.get('track_split', [])}, split votes excluded {v.get('excluded_split', 0)}"
               + f"   motion {motion_text(r)}", flush=True)
-        if n % 50 == 0:
-            print(f"frame {n}/{args.first + len(paths) - 1}", flush=True)
-    return counts
+        return panel
+    return draw, counts
+
+
+def review_mode(args, frames, nums):
+    """Default view: the previous processed frame with its tracks (left), the current view (right)."""
+    st = {"prev": None, "r": None, "n": None}
+
+    def draw(r):
+        frame, n = live_replay.shown_frame(r, frames), nums[r["frame"]]
+        right = current_view(frame, r)
+        if st["prev"] is None:
+            left = np.zeros_like(frame)
+            text(left, "no previous frame", (10, 60))
+        else:
+            left = draw_tracks(st["prev"].copy(), st["r"])
+            text(left, f"frame {st['n']}: tracks after it", (10, 20))
+        print(f"frame {n}: " + header(right, r, n))
+        panel = np.hstack([left, right])
+        cv2.imwrite(f"{args.out}/frame_{n:04d}.png", panel)
+        st.update(prev=frame, r={"tracks": r["tracks"]}, n=n)
+        return panel
+    return draw, None
+
+
+def drive(args, nav, draw, frames, nums, fps, videos):
+    """Every camera frame in order (review), or with --live as a live camera: frames that arrive while the model is
+    busy are dropped, the panels are drawn off the camera clock, and the videos show at every camera frame the newest
+    finished result with a LIVE / STALE bar; performance.json gets the timings."""
+    if not args.live:
+        kw = live_replay.process_kw(frames)
+        for i in range(len(frames)):
+            r = nav.process(frames[i], i, **kw)
+            r["frame"] = i
+            videos.write(draw(r))
+        return
+    live_replay.warmup(nav, frames)
+    live_replay.warn_playback(args.playback_speed)
+    lr = live_replay.LiveRender(draw)
+    lr.run(nav, frames, np.arange(len(frames)), fps, len(frames), args, nav.device)
+    for i in range(len(frames)):
+        videos.write(lr.panel(i, f"frame {nums[i]}"))
+    live_replay.render_performance(lr, len(frames), fps, args, f"{args.out}/performance.json", nav, frames[0],
+                                   nav.device)
 
 
 def header(img, r, n, label=""):
@@ -310,23 +361,26 @@ class Videos:
             w.release()
 
 
-def compare_angles(args, paths, videos):
-    """One tracker per DOWN_ANGLE_DEG, all fed the same Sobel and colour flags; panels side by side."""
-    nav = SidewalkNavigator(None, SobelTexture(), ColorDifference(), None)
-    trackers = [FeatureTracker() for _ in args.angles]
-    for k, path in enumerate(paths):
-        n = args.first + k
-        frame = cv2.resize(cv2.imread(path, cv2.IMREAD_REDUCED_COLOR_4), (EVAL_W, EVAL_H))
-        base = nav.process(frame, n - 1)
+def compare_angles(args, frames, nums, fps, videos):
+    """One tracker per DOWN_ANGLE_DEG, all fed the same Sobel and colour flags; panels side by side (every frame in
+    order: the trackers share one segmentation, so there is no single live timeline)."""
+    nav = make_nav(fps, tracking=False)
+    fwd = live_replay.scaled_forward_px(DEFAULT_BAND_PX, fps)
+    trackers = [FeatureTracker(default_forward=fwd) for _ in args.angles]
+    kw = live_replay.process_kw(frames)
+    for i in range(len(frames)):
+        n = nums[i]
+        base = nav.process(frames[i], i, **kw)
+        frame = live_replay.shown_frame({**base, "frame": i}, frames)
         flagged = base["anomaly"] | base["color_anomaly"]
         views = []
         for angle, tr in zip(args.angles, trackers):
             feature_tracking.DOWN_ANGLE_DEG = angle  # read at call time by FeatureTracker._forward
-            r = {**base, **tr.update(base["sidewalk"], base["focus"], flagged, n - 1)}
+            r = {**base, **tr.update(base["sidewalk"], base["focus"], flagged, i)}
             view = current_view(frame, r)
             print(f"frame {n} [{angle:g} deg]: " + header(view, r, n, f"DOWN_ANGLE_DEG {angle:g}   "))
             views.append(view)
-        divider = np.full((EVAL_H, 6, 3), 255, np.uint8)
+        divider = np.full((frame.shape[0], 6, 3), 255, np.uint8)
         panel = np.hstack(sum(([v, divider] for v in views), [])[:-1])
         cv2.imwrite(f"{args.out}/frame_{n:04d}.png", panel)
         videos.write(panel)
@@ -337,13 +391,18 @@ def main():
     ap.add_argument("--first", type=int, default=1, help="first frame, 1-based")
     ap.add_argument("--last", type=int, default=23, help="last frame, 1-based, inclusive")
     ap.add_argument("--out", default=OUT)
-    ap.add_argument("--fps", type=float, default=1.0, help="review frames per second in the videos")
+    ap.add_argument("--review-fps", type=float,
+                    help="panels per second in the videos (default: 1 for the review views, the camera rate with --live)")
     ap.add_argument("--angles", type=float, nargs="+", help="compare these DOWN_ANGLE_DEG values side by side")
     ap.add_argument("--arrows", action="store_true", help="previous boxes with an arrow to the box each matched")
     ap.add_argument("--current", action="store_true", help="only each frame's current tentative and guaranteed boxes")
     ap.add_argument("--status", action="store_true",
                     help="every tracked box by status: tentative, guaranteed, coasting, discarded")
+    live_replay.add_render_args(ap)
     args = ap.parse_args()
+    live_replay.check_render_args(args)
+    if args.live and args.angles:
+        raise SystemExit("--angles compares trackers on one shared segmentation; it has no live mode")
     if args.status and args.out == OUT:
         args.out = "runs/tracking_status"
     if args.angles and args.out == OUT:
@@ -354,40 +413,27 @@ def main():
         args.out = "runs/tracking_current"
     os.makedirs(args.out, exist_ok=True)
     paths = sorted(glob.glob(f"{SRC}/*.jpg"))[args.first - 1: args.last]
-    hold = max(1, round(VIDEO_FPS / args.fps))
+    frames, keep, fps = live_replay.dataset_camera(paths, args.fps, args.camera_res)
+    nums = [args.first + i for i in keep]  # dataset frame number of each camera frame
+    review_fps = args.review_fps or (fps * args.playback_speed if args.live else 1.0)
+    hold = max(1, round(VIDEO_FPS / review_fps))
     stem = f"{args.out}/review_{args.first}-{args.last}"
     videos = Videos(stem, hold)
-    if args.current or args.status:
-        counts = (render_status if args.status else render_current)(args, paths, videos)
-        videos.release()
-        print(f"box-frames drawn: {counts}")
-        print(f"Outputs in {args.out}/ (frame_*.jpg, {stem.split('/')[-1]}.mp4 and .webm)")
-        return
-    if args.angles or args.arrows:
-        (compare_angles if args.angles else render_arrows)(args, paths, videos)
+    print(f"{len(frames)} camera frames ({fps:g} FPS camera), {'live' if args.live else 'every frame in order'}")
+    if args.angles:
+        compare_angles(args, frames, nums, fps, videos)
         videos.release()
         print(f"Outputs in {args.out}/ (frame_*.png, {stem.split('/')[-1]}.mp4 and .webm)")
         return
-    nav = SidewalkNavigator(None, SobelTexture(), ColorDifference(), FeatureTracker())
-    prev, prev_r = None, None
-    for k, path in enumerate(paths):
-        n = args.first + k
-        frame = cv2.resize(cv2.imread(path, cv2.IMREAD_REDUCED_COLOR_4), (EVAL_W, EVAL_H))
-        r = nav.process(frame, n - 1)
-        right = current_view(frame, r)
-        if prev is None:
-            left = np.zeros_like(frame)
-            text(left, "no previous frame", (10, 60))
-        else:
-            left = draw_tracks(prev.copy(), prev_r)
-        text(left, f"frame {n - 1}: tracks after it" if prev is not None else "", (10, 20))
-        print(f"frame {n}: " + header(right, r, n))
-        panel = np.hstack([left, right])
-        cv2.imwrite(f"{args.out}/frame_{n:04d}.png", panel)
-        videos.write(panel)
-        prev, prev_r = frame, r
+    mode = status_mode if args.status else current_mode if args.current else arrows_mode if args.arrows else review_mode
+    draw, counts = mode(args, frames, nums)
+    drive(args, make_nav(fps), draw, frames, nums, fps, videos)
     videos.release()
-    print(f"Outputs in {args.out}/ (frame_*.png, {stem.split('/')[-1]}.mp4 and .webm)")
+    if counts is not None:
+        print(f"box-frames drawn: {counts}")
+    ext = "jpg" if counts is not None else "png"
+    print(f"Outputs in {args.out}/ (frame_*.{ext}, {stem.split('/')[-1]}.mp4 and .webm"
+          + (", performance.json" if args.live else "") + ")")
 
 
 if __name__ == "__main__":

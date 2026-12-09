@@ -628,6 +628,15 @@ Full model in live order from frame 1. The last column lists tracked boxes cover
   - The straight-walk defaults, the region speeds and `HORIZON_FRAC` come from the same 23 frames at 2 FPS.
 - **One motion per cell:** the outward drift really grows with the distance from the frame centre and with the row, but every box in a cell gets the cell's direction.
 - **Coasting:** a coasting box keeps its last size, so its prediction lags if the object grows while unseen.
+- **Coasting never ends for a still object:** a guaranteed obstacle that never leaves the frame (standing still, motion ~ 0), or a false one, keeps coasting.
+- **Head motion:** walking backwards, sideways or turning breaks the straight-walk prior, and so does head sway that shifts the whole image sideways for a step. The defaults also assume a fixed horizon, so turning the head breaks them until the voters re-estimate the cells.
+- **The focus top stands in for the horizon:** the in-region scale uses the first row of the focus area. When the focus area shrinks or breaks up, the top moves and every scale with it.
+- **One voter can set a cell:** with `MIN_PAIRS = 1`, a single established box sets its cell's motion. If it is a false obstacle that happens to move consistently, every other match in the cell is judged against its motion.
+- **Old votes are kept:** each cell's last bounded vote is reused until its next one, however old it is. Wrong votes that keep pointing the same way still walk the default by `VOTE_BOUND` per frame.
+- **Slow response to real changes:** the bound also slows the response to a true sudden change (stopping, or a frame-rate change). A cell takes about log(change) / log(`VOTE_BOUND`) frames to follow it.
+- **No distance fallback:** a box that moves further than its padded prediction (a poor prediction at low frame rates, or a thin box) is not matched. Its track is forgotten or coasts, and the box starts a new track.
+- **Self-moving obstacles are never confirmed:** people and bikes move on their own, so they fail the outlier test by design and never become guaranteed. Their current flags are still removed each frame.
+- **Merged obstacles are one track:** two obstacles whose boxes merge are tracked as one.
 - **Frame rate untested:** at 2 FPS objects move 30-120 px between frames, and at 30 FPS motion per frame is far smaller. That should help, but it is untested.
 - **The labels:** they count irregularities as sidewalk, so IoU cannot show whether hazards are caught.
 - **Scripts not saved:** the synthetic tests and replay scripts are in the session scratchpad, not in the repository.

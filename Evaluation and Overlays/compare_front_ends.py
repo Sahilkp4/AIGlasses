@@ -4,7 +4,8 @@ simulation of dataset_flip frames 1-100 (walk A).
 Each variant replaces only the segmentation front end. Its sidewalk mask goes through the rest of the pipeline unchanged
 (sidewalk_system.SidewalkNavigator.process): largest region -> focus area, Sobel texture check, colour difference check,
 feature tracking and navigation. The live replay and scoring are simulate_sidewalk.py's (run_live, evaluate_walk): frames
-arrive at 2 FPS on a wall clock, the navigator always takes the newest frame, frames that arrive while it is busy are
+arrive at the camera rate (default 2 FPS; --fps, --playback-speed, --camera-res and the other live_replay
+camera options) on a wall clock, the navigator always takes the newest frame, frames that arrive while it is busy are
 dropped, and every camera frame is scored with the newest result that had finished (lag and drops count).
 
 Variants:
@@ -39,7 +40,6 @@ import csv
 import glob
 import json
 import os
-import resource
 import subprocess
 import sys
 import time
@@ -52,9 +52,12 @@ import navigation
 import simulate_sidewalk
 from eval_sidewalk import EVAL_H, EVAL_W, gt_mask
 from feature_tracking import add_tracking_args, tracker
-from sidewalk_system import (SidewalkNavigator, add_color_args, add_model_in_arg, add_yoloe_args, color_check,
-                             yoloe_check)
-from simulate_sidewalk import FPS, RSS_UNIT, SRC, WARMUP, evaluate_walk, run_live, unpack
+from concurrent.futures import ThreadPoolExecutor
+
+import live_replay
+from sidewalk_system import (PARALLEL_CHECKS, SidewalkNavigator, add_color_args, add_model_in_arg, add_yoloe_args,
+                             color_check, yoloe_check)
+from simulate_sidewalk import FPS, SRC, LiveView, evaluate_walk, run_live, unpack
 from sobel_texture import THRESHOLD, WINDOW, SobelTexture
 from yoloe_expand import inscribed_box
 
@@ -72,7 +75,8 @@ LABELS = {"mine": "Mine (SegFormer-B2 ADE + gate + YOLOE)", "segformer_b5": "Seg
           "mask2former_swinl": "Mask2Former Swin-L Cityscapes", "pidnet_l": "PIDNet-L Cityscapes",
           "sam2": "SAM 2.1-L (my focus box)", "yoloe_text": "YOLOE-11L text 'sidewalk'",
           "segformer_b5_ade": "SegFormer-B5 ADE20K", "dinov2_s": "DINOv2 ViT-S/14 ADE20K",
-          "dinov2_b": "DINOv2 ViT-B/14 ADE20K", "dinov2_l": "DINOv2 ViT-L/14 ADE20K"}
+          "dinov2_b": "DINOv2 ViT-B/14 ADE20K", "segformer_b0_ade": "SegFormer-B0 ADE20K",
+          "sam2_tiny": "SAM 2.1-tiny (my focus box)", "dinov2_l": "DINOv2 ViT-L/14 ADE20K"}
 ADE_WALKABLE = ("sidewalk", "path")  # the same walkable classes as the user's model
 SEGFORMER_B5 = "nvidia/segformer-b5-finetuned-cityscapes-1024-1024"
 SEGFORMER_B5_ADE = "nvidia/segformer-b5-finetuned-ade-640-640"
@@ -84,6 +88,8 @@ DINOV2_MODELS = {"dinov2_s": ("facebook/dinov2-small", "vits14", (8, 9, 10, 11))
 DINOV2_HEAD_URL = "https://dl.fbaipublicfiles.com/dinov2/dinov2_{0}/dinov2_{0}_ade20k_ms_head.pth"
 MASK2FORMER = "facebook/mask2former-swin-large-cityscapes-semantic"
 SAM2 = "facebook/sam2.1-hiera-large"
+SAM2_TINY = "facebook/sam2.1-hiera-tiny"
+SEGFORMER_B0_ADE = "nvidia/segformer-b0-finetuned-ade-512-512"
 PIDNET_WEIGHTS = "runs/weights/LibrePIDNetl-sem.pt"
 PIDNET_IN = (1824, 1024)  # (w, h): Cityscapes' 1024 rows, dataset_flip's 16:9 aspect, divisible by 8
 YOLOE_WEIGHTS = "runs/weights/yoloe-11l-seg.pt"
@@ -278,14 +284,13 @@ class PidnetL(FrontEnd):
 
 
 class Sam2Box(FrontEnd):
-    checkpoint = f"{SAM2}, box prompt = inscribed box of the user's SegFormer-B2 focus area"
-
-    def __init__(self, device):
+    def __init__(self, device, checkpoint=SAM2):
         super().__init__(device)
         from transformers import Sam2Model, Sam2Processor
+        self.checkpoint = f"{checkpoint}, box prompt = inscribed box of the user's SegFormer-B2 focus area"
         self.segformer = SidewalkNavigator(device)  # the user's front end, as configured by default (fp16, gate 0.8)
-        self.processor = Sam2Processor.from_pretrained(SAM2)
-        self.model = Sam2Model.from_pretrained(SAM2).to(device).eval()
+        self.processor = Sam2Processor.from_pretrained(checkpoint)
+        self.model = Sam2Model.from_pretrained(checkpoint).to(device).eval()
         self.input_desc = "SAM 2 processor default (1024x1024); SegFormer-B2 512x512"
         self.last_box = None
 
@@ -345,6 +350,8 @@ class YoloeText(FrontEnd):
 FRONT_ENDS = {"segformer_b5": SegformerFront, "mask2former_swinl": Mask2FormerSwinL, "pidnet_l": PidnetL,
               "sam2": Sam2Box, "yoloe_text": YoloeText,
               "segformer_b5_ade": lambda device: SegformerFront(device, SEGFORMER_B5_ADE, ADE_WALKABLE),
+              "segformer_b0_ade": lambda device: SegformerFront(device, SEGFORMER_B0_ADE, ADE_WALKABLE),
+              "sam2_tiny": lambda device: Sam2Box(device, SAM2_TINY),
               **{v: (lambda device, v=v: Dinov2Ade(device, v)) for v in DINOV2}}
 
 
@@ -356,18 +363,24 @@ class FrontEndNavigator(SidewalkNavigator):
         self.front = front
         self.sobel, self.color, self.tracker, self.yoloe = sobel, color, track, None
         self.side, self.camera_height, self._corridor = side, camera_height, None
+        self.nav_planner, self._nav_b = navigation.PLANNER, None  # the route planner and Point B, as SidewalkNavigator
+        self.last_input_shape = self.last_logits_shape = None
         self.device, self.min_walk_prob, self.model_in = front.device, None, None
         self.last_class_map = None
+        # the Sobel and colour checks in two threads, as SidewalkNavigator.__init__ sets it up
+        self._pool = ThreadPoolExecutor(2) if PARALLEL_CHECKS and sobel and color else None
 
-    def segment(self, frame, timing=None, road_prob=None, walk_prob=None):
-        t = {}
+    def segment(self, frame, timing=None, road_prob=None, walk_prob=None, cpu=None):
+        t, c0 = {}, time.process_time()
         mask, self.last_class_map = self.front.predict(frame, t)
         if timing is not None:
             timing.update(t)
+        if cpu is not None:  # the front end's CPU time, as one block (its parts are not split)
+            cpu["inference_ms"] = 1000 * (time.process_time() - c0)
         return mask
 
-    def process(self, frame, frame_index=None, extra_area=None):
-        r = super().process(frame, frame_index, extra_area)
+    def process(self, frame, frame_index=None, extra_area=None, **kw):
+        r = super().process(frame, frame_index, extra_area, **kw)
         r["class_map"] = self.last_class_map
         return r
 
@@ -376,14 +389,14 @@ class MineNavigator(SidewalkNavigator):
     """The user's model unchanged, plus its ADE20K argmax at SegFormer's output resolution (128x128) for
     check_class_skew.py (about 1 ms, after segment()'s own timing)."""
 
-    def segment(self, frame, timing=None, road_prob=None, walk_prob=None):
-        out = super().segment(frame, timing, road_prob, walk_prob)
+    def segment(self, frame, timing=None, road_prob=None, walk_prob=None, cpu=None):
+        out = super().segment(frame, timing, road_prob, walk_prob, cpu=cpu)
         with torch.no_grad():
             self.last_class_map = self._logits.argmax(1)[0].to(torch.uint8).cpu().numpy()
         return out
 
-    def process(self, frame, frame_index=None, extra_area=None):
-        r = super().process(frame, frame_index, extra_area)
+    def process(self, frame, frame_index=None, extra_area=None, **kw):
+        r = super().process(frame, frame_index, extra_area, **kw)
         r["class_map"] = self.last_class_map
         return r
 
@@ -414,18 +427,24 @@ def load_gts(paths, out):
     return masks
 
 
-def run_variant(variant, device, limit, out_root, walkable=None):
+def run_variant(variant, device, limit, out_root, walkable=None, cam=None):
     """walkable: class names counted as sidewalk by a Cityscapes front end instead of ["sidewalk"] (the class-skew
-    rerun); its results go to <variant>__<classes>, so the main results are kept."""
+    rerun); its results go to <variant>__<classes>, so the main results are kept. cam: the live_replay camera options
+    (--fps, --playback-speed, --camera-res, ...)."""
     name = f"{variant}__{'+'.join(walkable)}" if walkable else variant
     out = f"{out_root}/{name}"
     os.makedirs(out, exist_ok=True)
-    paths = sorted(glob.glob(f"{SRC}/*.jpg"))[: limit or N_FRAMES]
-    gts = load_gts(paths, out_root)
-    print(f"[{variant}] loading frames 1-{len(paths)} at {EVAL_W}x{EVAL_H}...")
-    frames = [cv2.resize(cv2.imread(p, cv2.IMREAD_REDUCED_COLOR_4), (EVAL_W, EVAL_H)) for p in paths]
+    step = live_replay.frame_step(cam.fps, FPS, "dataset_flip")
+    fps = FPS / step
+    all_paths = sorted(glob.glob(f"{SRC}/*.jpg"))[:N_FRAMES]
+    idx = list(range(len(all_paths)))[::step][: limit or None]  # every step-th recorded frame is a camera frame
+    gts = load_gts(all_paths, out_root)[idx]
+    res = cam.camera_res or (EVAL_W, EVAL_H)
+    print(f"[{variant}] loading {len(idx)} camera frames at {res[0]}x{res[1]} ({fps:g} FPS camera)...")
+    frames = live_replay.load_frames([all_paths[i] for i in idx], cam.camera_res)
 
     a = pipeline_args(["--device", device])
+    a.forward_px = live_replay.scaled_forward_px(a.forward_px, fps)  # tracker motion is per camera frame
     track = tracker(a)
     sobel = SobelTexture(a.sobel_window, a.sobel_threshold)
     color = color_check(a)
@@ -453,29 +472,34 @@ def run_variant(variant, device, limit, out_root, walkable=None):
                 "min_walk_prob": None,
                 "yoloe_expansion": False, "class_map_size": "frame" if classes else None}
     meta["load_s"] = round(time.perf_counter() - t, 1)
+    rss_after_load = live_replay.rss_peak_mb()
+    hardware = {"machine": live_replay.machine_info(device), "model_load_s": meta["load_s"],
+                "cold_start_ms": live_replay.cold_start_ms(nav, frames[0])}
 
-    for img in frames[:WARMUP]:
-        nav.process(img)
-    nav.tracker.reset()  # each walk is a fresh session (as simulate_sidewalk.main)
-    if nav.yoloe and nav.yoloe.memory:
-        nav.yoloe.memory.reset()
+    live_replay.warmup(nav, frames)  # each walk is a fresh session (as simulate_sidewalk.main)
     slots, n_slots = np.arange(len(frames)), len(frames)
-    print(f"[{variant}] playing {n_slots / FPS:.1f}s at {FPS:g} FPS...")
-    cpu0 = time.process_time()
-    results = run_live(nav, frames, slots, FPS, n_slots)
-    cpu_ms = 1000 * (time.process_time() - cpu0)
-    peak_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / RSS_UNIT  # before scoring loads anything
+    live_replay.warn_playback(cam.playback_speed)
+    print(f"[{variant}] playing {'back to back' if cam.back_to_back else f'{n_slots / fps / cam.playback_speed:.1f}s'} "
+          f"at {fps:g} FPS (playback x{cam.playback_speed:g})...")
+    run = run_live(nav, frames, slots, fps, n_slots, speed=cam.playback_speed, capture_ms=cam.capture_latency_ms,
+                   back_to_back=cam.back_to_back, device=device)
+    results = run["results"]
+    peak_rss = live_replay.rss_peak_mb()  # before the FLOP count and scoring load anything
+    hardware["compute"] = live_replay.compute_profile(nav, LiveView(frames)[0])
 
     # evaluate_walk's "raw model baseline" becomes this variant's own front-end sidewalk mask (no pipeline, no lag)
     front_masks = {r["frame"]: unpack(r["sidewalk_mask"]) for r in results}
     simulate_sidewalk.baseline_masks = lambda frames_, idxs, device_: {i: front_masks[i] for i in idxs}
-    s, rows = evaluate_walk("A", frames, slots, n_slots, gts, results, FPS, device, True, out)
+    s, rows = evaluate_walk("A", LiveView(frames), slots, n_slots, gts, run, fps, device, True, out,
+                            speed=cam.playback_speed, target_ms=cam.latency_target_ms,
+                            display_ms=cam.display_latency_ms, profile=hardware["compute"],
+                            back_to_back=cam.back_to_back)
     s["front_end_only"] = s.pop("raw_model_baseline")
     for row in rows:
         row["front_end_iou"] = row.pop("raw_iou", "")
-    s["cpu"] = {"ms_per_processed_frame": round(cpu_ms / len(results), 1),
-                "utilisation_pct_of_one_core": round(100 * cpu_ms / (1000 * n_slots / FPS), 1),
-                "peak_rss_mb": round(peak_rss)}
+    s["memory"] = live_replay.memory_summary(rss_after_load, frames, peak_rss)
+    s["cpu"]["peak_rss_mb"] = s["memory"]["rss_peak_mb"]
+    s["hardware"] = hardware
     inf = np.array([r["timing_ms"].get("inference_ms", 0) for r in results])
     s["front_end_inference_ms"] = {"mean": round(float(inf.mean()), 1), "p95": round(float(np.percentile(inf, 95)), 1)}
     front_keys = ("preprocess_ms", "inference_ms", "postprocess_ms")
@@ -536,7 +560,8 @@ def stamp_video(path, msg, bar=28):
 SUMMARY_KEYS = ("variant", "label", "checkpoint", "input", "dtype", "walkable", "yoloe_expansion", "frames",
                 "processed", "dropped_pct", "update_hz", "live", "processed_no_lag", "front_end_only",
                 "focus_coverage_near_field", "latency_ms", "front_end_inference_ms", "front_end_total_ms",
-                "capture_to_result_ms", "cpu", "navigation_status", "stages_ms", "load_s")
+                "capture_to_result_ms", "cpu", "navigation_status", "stages_ms", "load_s", "camera_fps",
+                "sustainable_fps", "gpu_memory_mb", "memory", "hardware")
 
 
 def load_summaries(out_root, variants):
@@ -552,7 +577,7 @@ def load_summaries(out_root, variants):
 def tables(comp, title, intro):
     """Markdown lines: accuracy, speed and resources, navigation status and the models of the variants in comp."""
     best = max(c["live"]["iou"] for c in comp)
-    lines = [f"# {title}: dataset_flip walk A, frames 1-{comp[0]['frames']}, live at {FPS:g} FPS", "", intro, "",
+    lines = [f"# {title}: dataset_flip walk A, frames 1-{comp[0]['frames']}, live at {comp[0].get('camera_fps') or FPS:g} FPS", "", intro, "",
              "## Accuracy (sidewalk pixels at 960x540)", "",
              "| model | live IoU | live P | live R | live F1 | no-lag IoU | front end only IoU | near-field coverage |",
              "|---|---|---|---|---|---|---|---|"]
@@ -685,7 +710,8 @@ def grid_video(out_root, comp, scale=2 / 3, cols=3, name="comparison_grid.mp4", 
     tw, th, bar = int(EVAL_W * scale), int(EVAL_H * scale), 30
     top = 34 if title else 0
     rows_n = -(-len(caps) // cols)
-    writer = cv2.VideoWriter(f"{out_root}/{name}", cv2.VideoWriter_fourcc(*"avc1"), FPS,
+    vfps = caps[0][1].get(cv2.CAP_PROP_FPS) or FPS
+    writer = cv2.VideoWriter(f"{out_root}/{name}", cv2.VideoWriter_fourcc(*"avc1"), vfps,
                              (tw * cols, top + (th + bar) * rows_n))
     while True:
         canvas, got = np.zeros((top + (th + bar) * rows_n, tw * cols, 3), np.uint8), False
@@ -720,16 +746,19 @@ def main():
                                                   "e.g. sidewalk terrain; results go to <variant>__<classes>")
     ap.add_argument("--out", help="output folder (default: the suite's)")
     ap.add_argument("--summarize", action="store_true", help="only rebuild comparison.json / .md / grid video")
+    live_replay.add_camera_args(ap)
     args = ap.parse_args()
     variants, default_out = SUITES[args.suite]
     args.out = args.out or default_out
     os.makedirs(args.out, exist_ok=True)
     if args.variant:
-        run_variant(args.variant, args.device, args.limit, args.out, args.walkable)
+        run_variant(args.variant, args.device, args.limit, args.out, args.walkable, args)
         return
     if not args.summarize:
+        cam_opts = live_replay.camera_cli(args)  # passed on to each variant's process
         for v in variants:
             cmd = [sys.executable, os.path.abspath(__file__), "--variant", v, "--device", args.device, "--out", args.out]
+            cmd += cam_opts
             if args.limit:
                 cmd += ["--limit", str(args.limit)]
             if subprocess.run(cmd).returncode:

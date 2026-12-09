@@ -11,13 +11,21 @@ Runs last in sidewalk_system.SidewalkNavigator.process, after segmentation, the 
   4. Route: A* over grid nodes CELL px apart, from the bottom centre (the wearer). A node is the user's footprint,
      PATH_WIDTH_FACTOR user widths wide. A footprint touching a confirmed obstacle box, or a pixel that is not walkable
      or is off the frame, is forbidden. Step cost: UNSAFE_WEIGHT * unsafe share + SIDE_PENALTY * share on an obstacle's
-     less clear side + length in user widths.
+     less clear side + length in user widths. Destinations no path can reach (Planner.reachable, one sweep up the
+     grid) are skipped without running A*; the result is unchanged.
   5. Side of street: with nothing in the way the route goes to the --side half. When a confirmed obstacle is in the
      way or no route reaches it, both halves are routed and the safest, then furthest, then shortest route wins.
 
 Output per frame: the destination, waypoints, side choices, status (ok, unsafe, no_path, no_destination),
 flag_overridden, chosen_half, the lateral offset of the route ~1 m ahead and a steer word.
 Tests: Test Results/Navigation Test Summary.md.
+
+Planner choice (NAV_PLANNER, --nav-planner): the default is "dp" (since Dec 5). Steps 3-5 above are the "astar"
+planner, kept for comparison. "dp" and the other planners are in nav_planners.py. Its default rule ("smooth", since
+late Dec 6) follows the last route (carried between frames with carry()), bends only as much as obstacles need with a
+margin, eases back to straight, smooths the line and rate-limits the cue; Point C on the furthest reachable rows,
+with the whole padded width clear
+along the route. Comparison: Test Results/Navigation Planner Test Summary.md.
 
   python3 "AI Glasses Model/navigation.py" --calibrate
   python3 "AI Glasses Model/navigation.py" --source data/dataset_flip --first 1 --last 60 --side right   # JSON lines only
@@ -58,6 +66,7 @@ PATH_WIDTH_FACTOR = cfg.NAV_PATH_WIDTH_FACTOR  # the route's footprint is this m
 LOOKAHEAD_WIDTHS = cfg.NAV_LOOKAHEAD_WIDTHS  # steer from the route point about this many user widths (~1 m) along it
 STRAIGHT_M = cfg.NAV_STRAIGHT_M  # lateral offsets below this steer straight
 DATASET = cfg.NAV_DATASET
+PLANNER = cfg.NAV_PLANNER  # "astar" (below) or a nav_planners.py planner
 CALIB_WIDTH = cfg.NAV_CALIB_WIDTH  # calibration works at the live frame width (sidewalk_system.LIVE_W)
 
 ROUTE_COLOR = cfg.ROUTE_COLOR  # padding band: the footprint swept along the route, PATH_WIDTH_FACTOR user widths wide
@@ -213,9 +222,45 @@ class Planner:
                 out.setdefault(half, []).append((i, int(best[len(best) // 2])))
         return out
 
+    def reachable(self):
+        """Boolean (rows, columns) grid of the nodes a path from start can reach, whatever the costs. Moves never go
+        down, so one sweep up the rows is exact: a row is seeded from the reachable nodes below it (straight and
+        diagonal), and each seed spreads along its run of unblocked nodes. The start node counts even when blocked, as
+        in astar(), which only checks the nodes it steps to. Computed once per planner (costs do not change it)."""
+        if getattr(self, "_reach", None) is not None:
+            return self._reach
+        n_i, n_j = self.blocked.shape
+        free = ~self.blocked
+        reach = np.zeros((n_i, n_j), bool)
+        s = self.start[1]
+        for i in range(n_i):
+            if i == 0:  # left / right steps from the start node
+                seed = np.zeros(n_j, bool)
+                seed[max(s - 1, 0)] = seed[min(s + 1, n_j - 1)] = True
+            else:
+                below = reach[i - 1]
+                seed = below.copy()
+                seed[1:] |= below[:-1]
+                seed[:-1] |= below[1:]
+            seed &= free[i]
+            run = np.cumsum(np.r_[True, free[i][1:] != free[i][:-1]])  # one id per run of equal values
+            hit = np.zeros(run[-1] + 1, bool)
+            hit[run[seed]] = True
+            reach[i] = free[i] & hit[run]
+            if i == 0:
+                reach[0, s] = True
+            if not reach[i].any():
+                break
+        self._reach = reach
+        return reach
+
     def astar(self, goal):
         """Lowest-cost node path from start to goal, or None. Moves: up, up-left, up-right, left, right. A step costs
-        UNSAFE_WEIGHT * unsafe share + SIDE_PENALTY * penalty share + its length in user widths."""
+        UNSAFE_WEIGHT * unsafe share + SIDE_PENALTY * penalty share + its length in user widths. Returns None at once
+        for a goal reachable() rules out, instead of exhausting the search (blocked frames tried up to
+        2 x MAX_DEST_TRIES such searches)."""
+        if not self.reachable()[goal]:
+            return None
         n_i, n_j = self.unsafe.shape
         w_max = float(self.widths[0])
         gy, gx = self.ys[goal[0]], self.xs[goal[1]]
@@ -321,6 +366,37 @@ def passed_side(planner, path, box):
     return "left" if np.mean(xs) < (x0 + x1) / 2 else "right"
 
 
+def chaikin(pts, iters=3):
+    """Corner cutting: a smooth curve through a polyline (end points kept)."""
+    pts = np.asarray(pts, float)
+    for _ in range(iters):
+        if len(pts) < 3:
+            break
+        q = 0.75 * pts[:-1] + 0.25 * pts[1:]
+        r = 0.25 * pts[:-1] + 0.75 * pts[1:]
+        mid = np.empty((2 * len(q), 2))
+        mid[0::2], mid[1::2] = q, r
+        pts = np.vstack([pts[:1], mid[1:-1], pts[-1:]])
+    return pts
+
+
+def resample(pts, step):
+    """Points every step px along the polyline."""
+    pts = np.asarray(pts, float)
+    seg = np.hypot(*np.diff(pts, axis=0).T)
+    s = np.r_[0, np.cumsum(seg)]
+    if s[-1] < step:
+        return pts
+    t = np.arange(0, s[-1], step).tolist() + [s[-1]]
+    return np.c_[np.interp(t, s, pts[:, 0]), np.interp(t, s, pts[:, 1])]
+
+
+def carry(nav):
+    """What the next frame's navigate() gets as prev_dest: the "smooth" rule's state (last route, destination and
+    cue), or Point B (this frame's destination) for the other planners; None after a frame with no route."""
+    return nav.get("state", nav["destination"]) if nav else None
+
+
 def simplify(points):
     """Keeps the end points and the points where the direction changes."""
     if len(points) <= 2:
@@ -333,9 +409,16 @@ def simplify(points):
     return out
 
 
-def navigate(result, side="right", cam_h=CAMERA_HEIGHT_M):
+def navigate(result, side="right", cam_h=CAMERA_HEIGHT_M, prev_dest=None, planner=None, dt=None):
     """Plans the route for one SidewalkNavigator.process() result, considering confirmed obstacles only. Returns a
-    dict (JSON-ready except "swept", "walls", "hard" and "safe", masks for drawing)."""
+    dict (JSON-ready except "swept", "walls", "hard" and "safe", masks for drawing). planner (default NAV_PLANNER):
+    "astar" runs the code below; any other is a nav_planners.py planner, given prev_dest (carry() of the last frame's
+    result: Point B in pixels, or the "smooth" rule's state; None on a first frame) and dt (seconds since that frame;
+    None = one frame at NAV_CAMERA_FPS); "astar" ignores both."""
+    planner = planner or PLANNER
+    if planner != "astar":
+        import nav_planners  # imports this module
+        return nav_planners.navigate(result, side, cam_h, prev_dest, planner, dt)
     t0 = time.perf_counter()
     focus = result["focus"]
     H, W = focus.shape
@@ -397,7 +480,9 @@ def navigate(result, side="right", cam_h=CAMERA_HEIGHT_M):
         swept = planner.swept(path)
         swept_px = max(int(swept.sum()), 1)
         unsafe_frac = float((swept & ~safe).sum()) / swept_px
-        through_hard = int((planner.swept(path[1:]) & hard).sum())  # the wearer's own start footprint is exempt
+        after_start = planner.swept(path[1:])  # the route without the wearer's own start footprint
+        through_hard = int((after_start & hard).sum())  # the start footprint is exempt
+        out["path_unsafe_after_start_px"] = int((after_start & ~safe).sum())  # 0 on an unsafe route: only the start was
         out.update({"destination": list(points[-1]), "path": [list(p) for p in simplify(points)],
                     "path_unsafe_frac": round(unsafe_frac, 3), "path_hard_px": through_hard, "swept": swept})
         out["status"] = "unsafe" if unsafe_frac > 0 else "ok"
@@ -414,6 +499,56 @@ def navigate(result, side="right", cam_h=CAMERA_HEIGHT_M):
     out["start_blocked"] = bool(planner.blocked[planner.start])
     out["nav_ms"] = round(1000 * (time.perf_counter() - t0), 2)
     return out
+
+
+GATE_STATUSES = ("no_path", "no_destination", "unsafe")
+
+
+def gate_trigger(nav, height, rule="route", coverage=None, min_coverage=0.0, last_lateral=None, jump_m=0.0):
+    """Why YOLOE should run for this navigate() result (sidewalk_system's YOLOE gate), or None.
+    rule "route" (Dec 5 first test): the status is no_path, no_destination or unsafe, or the destination does not reach
+    past grid row R1 (feature_tracking.region_tops: the bottom TRACK_REGION_FRACS[0] of the frame).
+    rule "sufficient": SegFormer's result is not enough for a good path: no route (no_path / no_destination), or the
+    route does not reach row R2 ("not_r2"), or coverage (corridor_coverage: walkable share of the user's corridor in
+    R1, R2) is under min_coverage in either row ("low_room"), or (jump_m > 0) the route's lateral offset differs from
+    last_lateral, the last route shown, by more than jump_m ("lateral_jump"). "unsafe" is not a trigger: on walk A
+    every unsafe route is unsafe only at the wearer's start footprint."""
+    if rule == "route":
+        if nav["status"] in GATE_STATUSES:
+            return nav["status"]
+        if nav["destination"] is not None and nav["destination"][1] >= region_tops(height)[0]:
+            return "r1_destination"
+        return None
+    if nav["destination"] is None:
+        return nav["status"]
+    if dest_row(nav, height) != 2:
+        return "not_r2"
+    if coverage is not None and min_coverage > 0 and min(coverage) < min_coverage:
+        return "low_room"
+    if jump_m > 0 and last_lateral is not None and nav.get("lateral_m") is not None \
+            and abs(nav["lateral_m"] - last_lateral) > jump_m:
+        return "lateral_jump"
+    return None
+
+
+def corridor_coverage(safe, corridor, height):
+    """Walkable share (safe: focus minus confirmed boxes) of the user's forward corridor (user_corridor) in grid rows R1
+    and R2, as (r1, r2): the room the planner has to go forward and around obstacles."""
+    tops = region_tops(height)
+    out = []
+    for y0, y1 in ((int(round(tops[0])), height), (int(round(tops[1])), int(round(tops[0])))):
+        c = corridor[y0:y1]
+        n = int(c.sum())
+        out.append(round(float((safe[y0:y1] & c).sum()) / n, 4) if n else 0.0)
+    return tuple(out)
+
+
+def dest_row(nav, height):
+    """Grid row (1 = R1 close, bottom up) of the route's destination, or None."""
+    if nav["destination"] is None:
+        return None
+    y = nav["destination"][1]
+    return 1 + sum(y < t for t in region_tops(height))
 
 
 def draw_route(img, nav, scale=1.0, offset=(0, 0), text=True):
@@ -440,6 +575,12 @@ def draw_route(img, nav, scale=1.0, offset=(0, 0), text=True):
         line = [np.array([pt(p) for p in nav["path"]], np.int32)]
         cv2.polylines(img, line, False, (0, 0, 0), 4, cv2.LINE_AA)
         cv2.polylines(img, line, False, LINE_COLOR, 2, cv2.LINE_AA)
+    if not nav["path"] and nav.get("recovery"):  # no route: the red sidestep marker (nav_planners.recovery_marker)
+        line = [np.array([pt(p) for p in nav["recovery"]["path"]], np.int32)]
+        cv2.polylines(img, line, False, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.polylines(img, line, False, (40, 40, 230), 2, cv2.LINE_AA)
+    if nav.get("point_b"):  # nav_planners: the last frame's destination (Point B), a small cross
+        cv2.drawMarker(img, pt(nav["point_b"]), DEST_COLOR, cv2.MARKER_TILTED_CROSS, max(int(8 * scale), 5), 1)
     if nav["destination"]:
         cv2.circle(img, pt(nav["destination"]), max(int(6 * scale), 3), DEST_COLOR, 2)
     if text:
@@ -472,8 +613,9 @@ def frames_from(source, first, last):
 
 
 def json_fields(nav):
-    """The JSON-ready part of a navigate() result."""
-    return {k: v for k, v in nav.items() if k not in ("swept", "walls", "hard", "safe")}
+    """The JSON-ready part of a navigate() result (without the masks and the "smooth" rule's state, which repeats the
+    route)."""
+    return {k: v for k, v in nav.items() if k not in ("swept", "walls", "hard", "safe", "state")}
 
 
 def main():
@@ -489,6 +631,8 @@ def main():
     ap.add_argument("--last", type=int, default=0, help="last frame of a jpg directory, inclusive (0: all)")
     ap.add_argument("--side", choices=("left", "right"), default=cfg.NAV_SIDE, help="side-of-street flag")
     ap.add_argument("--camera-height", type=float, default=CAMERA_HEIGHT_M, help="camera height above ground, m")
+    ap.add_argument("--nav-planner", default=PLANNER, choices=("astar", "dp", "jps", "greedy", "beam", "medial"),
+                    help="route planner (nav_planners.py for all but astar)")
     ap.add_argument("--calibrate", action="store_true",
                     help="estimate the camera height from the person labels of dataset_flip and exit")
     ap.add_argument("--device")
@@ -513,7 +657,7 @@ def main():
 
     nav = SidewalkNavigator(args.device, SobelTexture(args.sobel_window, args.sobel_threshold) if args.sobel else None,
                             color_check(args), tracker(args), side=args.side, camera_height=args.camera_height,
-                            yoloe=yoloe_check(args))
+                            yoloe=yoloe_check(args), nav_planner=args.nav_planner)
     status_counts, hard_frames = {}, 0
     for i, frame in frames_from(args.source, args.first, args.last):
         frame = camera_frame(frame)

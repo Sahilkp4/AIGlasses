@@ -1,10 +1,14 @@
 # Focus Model Tests: Summary
 
-**Date:** November 22, 2026
+**Date:** November 22, 2026 (Round 7 added November 26, Round 8 November 27, 2026)
 
 **Outcome:** SAM 2 is replaced by **YOLOE-v8-S** as the model that recovers sidewalk SegFormer missed, and the focus area now uses a **confidence gate** (summed sidewalk + path probability > 0.8). YOLOE was chosen after reviewing side-by-side overlays of three candidate models.
 
-The full system (dataset_flip walk A, frames 1–600, live at 2 FPS) now scores **IoU 0.773** at **106 ms** mean latency, against 0.823 at 220 ms for the SAM 2 system it replaces. It finds a route in more frames than either earlier YOLOE version.
+The full system (dataset_flip walk A, frames 1–600, live at 2 FPS) scored **IoU 0.809, precision 0.951** at **172 ms** mean latency after Round 8, against 0.823 at 220 ms for the SAM 2 system it replaces. After the November 27 changes (no connectivity filter, veto on every YOLOE match, sliding-window memory) it scores **IoU 0.821, precision 0.962 at 132 ms**: see [YOLOE System Summary.md](YOLOE%20System%20Summary.md).
+
+- **Round 7:** YOLOE is prompted with a box inside the focus area at confidence 0.05.
+- **Round 8:** up to 8 past prompt embeddings are scored in the same YOLOE pass. A SegFormer veto stops them from adding non-walkable pixels. (Changed Nov 27: the memory is now a sliding window of the last 8, and the veto covers every YOLOE match.)
+- **Against the bounding-box version:** precision 0.888 → 0.951 and IoU 0.773 → 0.809, with 371 against 378 routes, and 66 ms slower.
 
 On the offline numbers, DINOv3 seed matching was the most accurate candidate (IoU 0.876 alone, 76 ms). YOLOE was the fastest (~25 ms). How the system works now is described in [YOLOE System Summary.md](YOLOE%20System%20Summary.md).
 
@@ -14,7 +18,9 @@ On the offline numbers, DINOv3 seed matching was the most accurate candidate (Io
 | Margin focus + SAM 2 (previous default) | 0.823 | 0.920 | 0.886 | 91.5% | – | 220 ms |
 | P > 0.8 focus, no expansion | 0.743 | 0.976 | 0.757 | 81.0% | 334 | 73 / 100 ms |
 | P > 0.8 focus + YOLOE, first version (cell limit, every flag cuts) | 0.786 | 0.912 | 0.851 | 88.9% | 368 | 114 / 156 ms |
-| **P > 0.8 focus + YOLOE, current (any cell, confirmed-box cut)** | **0.773** | 0.888 | 0.857 | 89.4% | **378** | **106 / 141 ms** |
+| P > 0.8 focus + YOLOE, bounding box, conf 0.25 (any cell, confirmed-box cut) | **0.773** | 0.888 | 0.857 | 89.4% | **378** | **106 / 141 ms** |
+| P > 0.8 focus + YOLOE, inside box, conf 0.05 | 0.769 | 0.948 | 0.804 | 85.0% | 339 | 141 / 198 ms |
+| **P > 0.8 focus + YOLOE, current: inside box, conf 0.05 + embedding memory** | 0.809 | **0.951** | 0.844 | 88.6% | 371 | 172 / 242 ms |
 
 No frames were dropped in any run.
 
@@ -28,6 +34,8 @@ No frames were dropped in any run.
 | 4 | Does YOLOE work better with the focus area as a mask prompt instead of a box? | No: IoU 0.386 against 0.724 for the box |
 | 5 | Replace SAM 2 with YOLOE in the full system | IoU 0.786, latency halved (114 ms) |
 | 6 | Let YOLOE add pixels in any grid cell, and cut its expansion only at confirmed obstacle boxes | IoU 0.773, more routes found (378), 106 ms |
+| 7 | Prompt with a box holding only SegFormer-confident sidewalk (inside box) instead of the bounding box, at conf 0.25 and 0.05 | Inside box at 0.05 adopted: same IoU, precision 0.888 → 0.948, but 339 routes and 141 ms |
+| 8 | Keep past prompt embeddings and score them with the current one (which to keep, how to use them, SegFormer veto, bank size), chosen on blind overlays | 8-entry novelty bank, cosine < 0.9 to store, non-walkable veto > 0.8: IoU 0.769 → 0.809, routes 339 → 371, 172 ms |
 
 ## Round 1: confidence gate
 A pixel counts as walkable only where SegFormer's summed softmax over sidewalk + path is above 0.8. The probability is computed at SegFormer's 1/4 output resolution in fp32 and bilinearly upsampled, the same way the margin is. The focus area is the largest 4-connected region of that mask. It is now the default (`--min-walk-prob`, `MIN_WALK_PROB` in `sidewalk_system.py`); `--min-walk-prob 0` restores the margin method (top class walkable).
@@ -42,7 +50,7 @@ A pixel counts as walkable only where SegFormer's summed softmax over sidewalk +
 The gate removes about 60% of the focus area's wrong pixels, but it costs 11 points of recall. The gated focus area is better than the margin focus in 6 frames and worse in 143. In the full system it costs 8 IoU points before any expansion (0.821 → 0.743).
 
 ## Round 2: three models prompted with the focus area
-Each model was given what its documentation says it accepts (`focus_models.py`, `eval_focus_models.py`):
+Each model was given what its documentation says it accepts (`focus_models.py`, `eval_focus_models_RETIRED.py`):
 
 | Model | Checkpoint | Takes | Given |
 |---|---|---|---|
@@ -88,7 +96,7 @@ Model times are on top of SegFormer's ~41 ms.
 - **No prompted model joined to the gated focus area beat the margin focus area (0.837).**
 
 ## Round 3: side-by-side overlay, frames 1–100
-`render_focus_models.py` renders a 2×2 grid per frame:
+`render_focus_models_RETIRED.py` renders a 2×2 grid per frame:
 
 | Tile | Shows |
 |---|---|
@@ -120,7 +128,7 @@ The settings drawn in the overlay scored lower on these frames: YOLOE at conf �
 - The cost is that the box's road and car content broadens the prompt, so YOLOE marks some road.
 
 ## Round 4: YOLOE with a mask prompt, frames 1–600
-YOLOE also takes a mask as its visual prompt. `YOLOE.predict` only accepts boxes, and ultralytics' mask path fails at inference: the letterboxed mask keeps a channel axis. `yoloe_expand.YoloeVP` fixes this with a predictor subclass. The prompt was the P > 0.8 focus area itself. The 600-frame overlay (`render_focus_models.py --last 600 --fourth yoloe-mask`, `runs/focus_model_overlay_600/`) shows the input, DINOv3, YOLOE with the box and YOLOE with the mask.
+YOLOE also takes a mask as its visual prompt. `YOLOE.predict` only accepts boxes, and ultralytics' mask path fails at inference: the letterboxed mask keeps a channel axis. `yoloe_expand.YoloeVP` fixes this with a predictor subclass. The prompt was the P > 0.8 focus area itself. The 600-frame overlay (`render_focus_models_RETIRED.py --last 600 --fourth yoloe-mask`, `runs/focus_model_overlay_600/`) shows the input, DINOv3, YOLOE with the box and YOLOE with the mask.
 
 | Raw mask, frames 1–600 | IoU | P | R | Frames with nothing marked | ms |
 |---|---|---|---|---|---|
@@ -144,7 +152,7 @@ Full system (`simulate_sidewalk.py --walks A`, `runs/sidewalk_yoloe/`, overlay i
 - 3.7 points below the SAM 2 system (0.823) at half its latency. The expansion stage takes YOLOE 25 ms + flag cut 11 ms, against SAM 2's 132 ms + 10 ms.
 - In the overlay, a rust-red patch (the brown wash at 45%) often appeared on road and other unmarked surfaces. These were YOLOE pixels cut off by Sobel/colour flags. On frame 251, 37% of the cut pixels were labelled sidewalk and 71% of the YOLOE pixels kept were.
 
-## Round 6: any grid cell, confirmed-box cut (current default)
+## Round 6: any grid cell, confirmed-box cut
 Two changes:
 1. **Any grid cell.** YOLOE pixels may be added in any grid cell (`--yoloe-keep-zone none`), still only where 4-connected to the focus area.
 2. **Confirmed-box cut.** Only pixels inside this frame's confirmed obstacle boxes (guaranteed tracks, including coasting ones) cut YOLOE's connection (`--yoloe-cut boxes`). Sobel/colour flags elsewhere no longer cut anything. This needed a new order:
@@ -167,11 +175,73 @@ Full system (`runs/sidewalk_yoloe_boxcut/`, overlay `overlay_walkA.mp4`), agains
 - Latency 114 → 106 ms. The cut costs 1 ms, where the second run of the checks cost 11 ms. The colour check finds more objects (675 against 379) because it scores a larger area.
 - On the first 30 frames, 95% of the pixels the box cut removed were labelled sidewalk lying beyond a confirmed obstacle.
 
+## Round 7: inside box and confidence cutoff
+The bounding-box prompt covers road, cars and planting as well as sidewalk, so YOLOE's embedding partly describes them and it marks road as walkable. The alternative is the largest rectangle lying entirely inside the focus area (`--yoloe-box inside`), which holds only pixels SegFormer is confident are sidewalk. Each box was tried at the old cutoff (0.25) and at ultralytics' visual-prompt default (0.05).
+
+Four full pipelines, every frame of walk A in order (no real-time dropping), scored on the final focus area after the box cut (`render_yoloe_box_conf_RETIRED.py`, `runs/yoloe_box_conf_overlay/`):
+
+| Variant | IoU | P | R | Sidewalk / wrong added (Mpx) | Frames better / worse than SegFormer alone | Frames YOLOE kept nothing |
+|---|---|---|---|---|---|---|
+| SegFormer focus only | 0.761 | 0.975 | 0.776 | – | – | – |
+| Bounding box, 0.25 | **0.792** | 0.881 | 0.887 | 5.33 / 4.81 | 275 / 107 | 91 |
+| Bounding box, 0.05 | 0.718 | 0.766 | 0.919 | 6.88 / 12.50 | 233 / 226 | 37 |
+| Inside box, 0.25 | 0.765 | 0.972 | 0.783 | 0.33 / 0.14 | 38 / 4 | 322 |
+| **Inside box, 0.05** | 0.790 | **0.944** | 0.829 | 2.54 / 1.43 | 222 / **36** | 59 |
+
+- The bounding box wins only on frames 1–100 (mean frame IoU 0.826 against 0.772), the narrow path between parked cars. On frames 101–300 and 501–600 the inside box at 0.05 is ahead. On frame 451 the bounding box marks the whole red road (IoU 0.45 against SegFormer's 0.78).
+- A frames 1–100 sweep of the cutoff with the bounding box (`eval_yoloe_conf_RETIRED.py`, `runs/yoloe_conf/`) peaked at 0.1 (IoU 0.856 against 0.831 at 0.25). Over all 600 frames the bounding box at 0.05 is the worst variant, so that sweep did not generalise.
+- The cutoff does not change YOLOE's prompt embedding; it only filters the matched instances.
+
+Adopted: inside box at 0.05 (`BOX = "inside"`, `CONF = 0.05`). Standard full-system run (`simulate_sidewalk.py --walks A`, `runs/sidewalk_yoloe_inside005/`, overlay `overlay_walkA.mp4`), against Round 6:
+- IoU 0.773 → 0.769, precision 0.888 → 0.948, recall 0.857 → 0.804.
+- Near-field coverage 89.4% → 85.0%.
+- Routes:
+
+  | Route status (of 600 frames) | Round 6 | Current |
+  |---|---|---|
+  | ok | 378 | 339 |
+  | no path | 76 | 113 |
+  | unsafe | 38 | 43 |
+  | no destination | 108 | 105 |
+
+- Latency 106 → 141 ms mean (p95 141 → 198 ms). YOLOE 24 → 50 ms: at 0.05 it keeps about 6 instances per frame, each a mask to upsample and merge. Navigation 13 → 18 ms. No frames dropped at 2 FPS.
+- The colour check finds fewer objects (424 against 675) because it scores a smaller area.
+
+## Round 8: embedding memory (superseded Nov 27 by the sliding window and full veto; see YOLOE System Summary.md)
+Full results, tables and overlays: [YOLOE Embedding Memory Test Summary.md](YOLOE%20Embedding%20Memory%20Test%20Summary.md).
+
+**What it does:**
+- Each frame's prompt embedding (512-d, 2 KB) can be stored.
+- Up to 8 are scored in the same YOLOE pass as the current prompt, one class each, so no extra backbone pass is needed.
+- Their matches are unioned and grown from the focus area as before.
+
+**What was learned:**
+- **Memory alone matched road after the crossings** (frames 501–600: 0.73 → 0.36). The stored embeddings were real sidewalk, but grey-paver sidewalk from the crossing matched the grey road after it.
+- **Filtering by cosine to the current prompt cannot separate good from bad entries.**
+- **A SegFormer veto fixes it:** memory may not add pixels with a non-walkable class > 0.8, taken from the frame's own SegFormer output. Every veto variant beat no memory.
+- **Bank size:** 4 / 8 / 12 / 16 entries gave IoU 0.825 / 0.836 / 0.837 / 0.839 offline. 8 was chosen.
+- **Blind overlay scoring** (no memory against three variants): the 8-entry novelty bank with veto 0.8 was best. IoU 0.832, 371 routes, best tile on 256 of 600 frames.
+- **Frames with no focus area stay unlabelled** (user rule: memory never labels what SegFormer does not classify as walkable).
+
+Standard run (`runs/sidewalk_yoloe_memory/`) against Round 7:
+- IoU 0.769 → 0.809, precision 0.948 → 0.951, recall 0.804 → 0.844.
+- Near-field coverage 85.0% → 88.6%.
+- Routes:
+
+  | Route status (of 600 frames) | Round 7 | Current |
+  |---|---|---|
+  | ok | 339 | 371 |
+  | no path | 113 | 87 |
+  | unsafe | 43 | 49 |
+  | no destination | 105 | 93 |
+
+- Latency 141 → 172 ms mean (p95 198 → 242 ms). YOLOE 50 → 79 ms. No frames dropped at 2 FPS.
+
 ## Method
 - **Data:** dataset_flip walk A, frames 1–600 at 960×540, labels from `eval_sidewalk.gt_mask` (sidewalk polygons minus occluders). Pixels are pooled over frames unless "mean per-frame IoU" is stated. Walk B mirrors walk A, so it was not used.
 - **Hardware:** Apple M5, MPS. Times are per frame with GPU sync, first frame excluded.
 - **Offline rounds 1–4** ran the front end only: no Sobel/colour checks, tracking or navigation. The SAM 2 reference therefore had no flag cut.
-- **Full-system rounds 5–6** used `simulate_sidewalk.py --walks A`: live replay at 2 FPS with dropped frames counted, then the checks, tracking and navigation.
+- **Full-system rounds 5–8** used `simulate_sidewalk.py --walks A`: live replay at 2 FPS with dropped frames counted, then the checks, tracking and navigation.
 - **Environment:**
   - EfficientSAM3 needs Python ≥ 3.12, so rounds 2–4 ran in a separate 3.12 venv (built with `uv` in the session scratchpad).
   - The full system, including YOLOE, runs on the system Python 3.9.
@@ -185,15 +255,20 @@ Full system (`runs/sidewalk_yoloe_boxcut/`, overlay `overlay_walkA.mp4`), agains
 |---|---|
 | Offline scores | `runs/focus_model_eval/`, `runs/focus_model_eval_dino/` (summary.json, per_frame.csv) |
 | Model overlays | `runs/focus_model_overlay/` (frames 1–100), `runs/focus_model_overlay_600/` (frames 1–600, with per_frame.csv) |
-| Full-system runs | `runs/sidewalk_yoloe/`, `runs/sidewalk_gate_no_yoloe/`, `runs/sidewalk_yoloe_video/`, `runs/sidewalk_yoloe_boxcut/` |
-| Scripts | `focus_models.py`, `eval_focus_models.py`, `render_focus_models.py`, `yoloe_expand.py`, `simulate_sidewalk.py` |
+| Full-system runs | `runs/sidewalk_yoloe/`, `runs/sidewalk_gate_no_yoloe/`, `runs/sidewalk_yoloe_video/`, `runs/sidewalk_yoloe_boxcut/`, `runs/sidewalk_yoloe_inside005/` |
+| Prompt box / cutoff (Round 7) | `runs/yoloe_box_conf_overlay/` (four-variant overlays, per_frame.csv), `runs/yoloe_conf/` (cutoff sweep, frames 1–100) |
+| Embedding memory (Round 8) | `runs/yoloe_memory_eval/`, `_r2/`, `_r3/` (sweeps), `runs/yoloe_memory_overlay/` (blind overlays, key.json), `runs/sidewalk_yoloe_memory/` (standard run), `runs/yoloe_memory_current_overlay/` |
+| Scripts | `focus_models.py`, `eval_focus_models_RETIRED.py`, `render_focus_models_RETIRED.py`, `yoloe_expand.py`, `simulate_sidewalk.py`, `render_yoloe_box_conf_RETIRED.py`, `eval_yoloe_conf_RETIRED.py`, `yoloe_memory.py`, `eval_yoloe_memory_RETIRED.py`, `render_yoloe_memory.py` |
 
 ## Open questions and next steps
 - **The current system is 5 IoU points below the SAM 2 system.** The gate's lost recall is only partly recovered. Options:
   - Run YOLOE on the margin focus area instead of the gated one.
   - Lower the gate (e.g. 0.6).
-  - Try `--yoloe-cut box-flags` or `--yoloe-keep-zone cells` with the confirmed-box cut.
-- **Precision fell with the any-cell rule.** Road joined through the bounding-box prompt is the likely cause; a near-field or edge-weighted score would show whether it matters for routing.
+  - ~~Try `--yoloe-cut box-flags` or `--yoloe-keep-zone cells` with the confirmed-box cut.~~ Both options were removed on Nov 27.
+- **Precision fell with the any-cell rule.** Road joined through the bounding-box prompt was the cause; the inside box (Round 7) restored it (0.948), at the cost of recall and routes.
+- **Routes fell with the inside box (378 → 339); the memory recovered most of them (371).** Unsafe routes rose 43 → 49 with the wider area.
+- **False obstacle boxes delete matched sidewalk** (frame 26: 54k px). Cap box size, or skip the cut when SegFormer's focus area collapses.
+- **A spatial memory is untested.** Carrying the previous frame's sidewalk forward with the camera motion would complement the appearance memory.
 - **The box cut drops real sidewalk beyond confirmed obstacles.** That is by design, but navigation could instead route around the box and keep the far side.
 - **DINOv3 was never tried in the full system.** It was the most accurate model offline, but its negative-seed source was chosen on the same frames it was scored on.
 - **No independent check.** All scores come from one labelled walk. The HoloLens window (1:30–2:30) is unlabelled; it can still show whether YOLOE keeps the walkway SegFormer calls road.

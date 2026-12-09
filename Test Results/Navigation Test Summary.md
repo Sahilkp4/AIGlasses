@@ -2,6 +2,15 @@
 
 **Date:** November 18, 2026
 
+**Update (December 5):** the figures below are from November 18 and predate YOLOE, the reachability skip and the new planner.
+- **Current A\* planner, full pipeline on walk A** (fixed machine settings):
+  - navigation 7.6 ms mean, 18.4 ms p95;
+  - routes ok / unsafe / no_path / no_destination: 371 / 42 / 90 / 97.
+- **New `dp` planner** (Point C anywhere safe, toward the last frame's destination):
+  - navigation 2.8 ms mean, 3.7 ms p95;
+  - 420 route frames.
+- See [Navigation Planner Test Summary.md](Navigation%20Planner%20Test%20Summary.md).
+
 **Outcome:** Navigation (`navigation.py`) is built, part of the full model, and on by default with the side-of-street flag set to right. It plans a route for the wearer's body, padded to 1.5 times the user's width, from the bottom centre of the frame to a destination ahead. The route goes around confirmed obstacles and stays on sidewalk-labelled ground.
 
 **Full walk A, current logic** (600 frames, live at 2 FPS, `runs/nav/centre_dest_1_600/`):
@@ -88,6 +97,7 @@ On flat ground, a camera at height `h` sees a ground width `W` at image row `y` 
    - **Each step costs:** `1000 × unsafe share + 50 × penalty share + step length / mean user width`.
    - **That makes the order:** safest first, then the clearer side of each obstacle, then shortest.
    - **Heuristic:** the straight-line distance divided by the widest user width, which never overestimates.
+   - **Unreachable destinations are skipped** (since Dec 5, `Planner.reachable`). One sweep up the grid finds every node a path can reach. A destination outside that set returns "no path" at once instead of a full failed search. Results are identical on all 600 frames of walk A; the navigation p95 fell from 21 to 17 ms ([Runtime Optimization Test Summary.md](Runtime%20Optimization%20Test%20Summary.md)).
    - The start node itself may be blocked, but every node after it must be free.
 7. **Side-of-street flag.**
    - **Free path:** if the straight way to the best destination in the flag's half meets no confirmed box, and a route reaches it, that route is used.

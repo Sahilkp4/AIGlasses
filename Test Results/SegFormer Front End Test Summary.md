@@ -1,6 +1,6 @@
 # SegFormer Front End Tests: Summary
 
-**Dates:** November 9, 2026 (B0 front end, margin method); November 20, 2026 (resolution, model choice, fp16, HoloLens 2)
+**Dates:** November 9, 2026 (B0 front end, margin method); November 20, 2026 (resolution, model choice, fp16, HoloLens 2); December 6, 2026 (NVIDIA B0 / B1 / B2 inside my model)
 
 **Current outcome (November 20):** the default segmentation model is now **SegFormer-B2 trained on ADE20K by the SegFormer authors** (`nvidia/segformer-b2-finetuned-ade-512-512`). It runs in **fp16 on a GPU**, at a **512 x 512** input, with ADE20K `sidewalk` and `path` counted as walkable. It replaced the community B0 fine-tune (`tobiasc/segformer-b0-finetuned-segments-sidewalk`).
 
@@ -9,6 +9,12 @@ On labelled walk A, the full model's refined focus IoU rose from 0.654 to 0.821,
 The margin method, the frame shrink to 960 x 540 and the 512 x 512 squash from November 9 are unchanged. Two safety questions remain open:
 - The HoloLens footage has no labels.
 - B2 labels more of each hazard as walkable before the checks run (see Hazards left walkable).
+
+**Update, December 6:** NVIDIA's own ADE20K **B0 and B1** were tested inside my model for the first time. The B0 adopted against on November 20 was the community `tobiasc` fine-tune, not NVIDIA's.
+- **B1 with the 0.8 cutoff and YOLOE matched B2 on walk A** (live IoU 0.819 vs 0.814, 431 vs 416 routes) at **64 vs 73 ms**.
+- **B0 with the same cutoff was worse** (0.770): the cutoff, tuned on B2, removes too much of B0's less-confident sidewalk.
+- **B0 on its own labels** scored 0.797 at 26 ms, with lower precision (0.906).
+- **Decision: B2 stays the default.** The user reviewed the overlay. B2 is the most accurate: many surfaces that look like sidewalk, such as light-coloured tree trunks, B2 correctly does not label sidewalk, but B1 does. See [December 6](#december-6-nvidia-b0--b1--b2-inside-my-model).
 
 ## Current status
 ### Current design
@@ -490,7 +496,7 @@ This is the share of each hand-outlined target inside the refined focus (walkabl
 Getting the pothole back to about a third needs threshold 1.85, which roughly doubles false flags and gives back most of the IoU gain.
 
 #### Overlay review
-`python3 render_segformer_compare.py` wrote `runs/segformer_compare/overlay_walkA.mp4` and stills of the target frames. It shows three panels side by side: old, margin at 512 x 512, and margin at 672 x 384. Nothing else differs between panels. Panel 1 matched the last full run (`runs/sidewalk_final_color/per_frame.csv`) on all 600 frames.
+`python3 render_segformer_compare.py` wrote `runs/segformer_compare/overlay_walkA.mp4` and stills of the target frames. It shows three panels side by side: old, margin at 512 x 512, and margin at 672 x 384. Nothing else differs between panels. Panel 1 matched the last full run (`runs/sidewalk_final_color/per_frame.csv`) on all 600 frames. *(Dec 5: the script is retired as `render_segformer_compare_RETIRED.py`. It builds the current model, now SegFormer-B2 ADE20K rather than B0, so it no longer reproduces this comparison or this check.)*
 
 On review, **margin + 672 x 384 performed poorly in accuracy, and margin alone looked identical to the old model.** That matches the measurements: margin changes about 0.4% of focus pixels, all at edges.
 
@@ -534,7 +540,7 @@ That is about 2-4% of a 46 ms frame. The gain is real but small.
   - `segment()` returns the boolean mask.
   - `process()` drops `np.isin`.
   - Timing keys and output keys are unchanged.
-- **`eval_segformer_pipeline.py`:** its `FrontEnd` keeps the old argmax path as `"current"` for comparisons, and `render_segformer_compare.py` uses it.
+- **`eval_segformer_pipeline.py`:** its `FrontEnd` keeps the old argmax path as `"current"` for comparisons, and `render_segformer_compare_RETIRED.py` uses it.
 
 #### Checks
 - **10 frames:** the new mask is pixel-identical to the margin method tested above. At every output cell it makes the argmax decision. It differs from the old method on 0.3-1.0% of pixels. The focus area stays inside the sidewalk mask.
@@ -577,10 +583,82 @@ That is about 2-4% of a 46 ms frame. The gain is real but small.
 - **Scripts:**
   - `eval_segformer_input.py` (Test 1 and timing)
   - `eval_segformer_pipeline.py` (Test 3)
-  - `render_segformer_compare.py` (overlay)
+  - `render_segformer_compare_RETIRED.py` (overlay, retired Dec 5)
 - **Outputs:**
   - `runs/segformer_input_eval/`
   - `runs/segformer_pipeline_eval/`
   - `runs/segformer_compare/`
   - `runs/sidewalk_final_margin/`
 - **One-off analyses:** the combined settings, per-frame diagnosis, threshold sweep, front-end split and Test 4 scripts were run from a scratch folder; their logs are saved in the output folders above.
+
+## December 6: NVIDIA B0 / B1 / B2 inside my model
+**Question:** can a smaller NVIDIA SegFormer replace B2 inside my model?
+
+**Why now:** this was never actually tested.
+- On November 20, B2 replaced the community B0 (`tobiasc/segformer-b0-finetuned-segments-sidewalk`), a small third-party fine-tune.
+- NVIDIA's own ADE20K B0 and B1 (`nvidia/segformer-b{0,1}-finetuned-ade-512-512`) were never run in the pipeline.
+- On December 6, NVIDIA's B0 ran out of the box in the front-end comparison. It nearly matched my model: live IoU 0.800 vs 0.812, at 62 vs 74 ms.
+
+**Setup:** `Evaluation and Overlays/compare_segformer_sizes.py`.
+- **Code:** every configuration is the live simulation's own `SidewalkNavigator` (`simulate_sidewalk.build_navigator`), with only the options below changed.
+- **Data:** walk A frames 1–600, live, a frame every 100 ms (10 FPS, the 2 FPS walk at ×5).
+- **Pipeline:** current, with the DP planner.
+- **Machine:** fixed settings on mains power; one process per configuration; all fp16. All four runs are marked `controlled: true`.
+
+| Config | Options | Meaning |
+|---|---|---|
+| My model | defaults | SegFormer-B2 ADE20K, 0.8 cutoff, YOLOE, checks, tracking, navigation |
+| B0 alone | `--model …b0… --min-walk-prob 0 --no-yoloe` | B0's own sidewalk + path labels (margin method = its argmax), then my Sobel and colour checks, obstacle tracking and navigation |
+| B0 integrated | `--model …b0…` | B0 with the 0.8 cutoff and YOLOE |
+| B1 integrated | `--model …b1…` | B1 with the 0.8 cutoff and YOLOE |
+
+**Results:**
+
+| | My model (B2) | B0 alone | B0 integrated | B1 integrated |
+|---|---|---|---|---|
+| Live IoU | 0.814 | 0.797 | 0.770 | **0.819** |
+| Precision / recall | **0.957** / 0.844 | 0.906 / **0.869** | 0.944 / 0.807 | 0.944 / 0.861 |
+| F1 | 0.897 | 0.887 | 0.870 | **0.901** |
+| Front end only IoU (own mask, no lag) | 0.786 | **0.808** | 0.679 | 0.797 |
+| Near-field sidewalk covered by focus | 89.6% | 89.2% | 85.5% | **90.0%** |
+| Frames processed | 599/600 | 600/600 | 600/600 | 600/600 |
+| Latency mean / p95 | 73 / 99 ms | **26 / 34 ms** | 65 / 88 ms | 64 / 84 ms |
+| Frames over 100 ms | 4.3% | **0%** | 2.2% | 1.8% |
+| SegFormer / YOLOE time | 29.7 / 32.0 ms | 18.1 / – ms | 21.2 / 32.8 ms | 21.5 / 31.4 ms |
+| Routes ok / no path / no destination | 416 / 114 / 69 | 390 / 147 / 63 | 384 / 135 / 81 | **431** / **97** / 72 |
+| Colour-check objects | **461** | 973 | 555 | 469 |
+| Routes crossing unsafe ground | 0 | 0 | 0 | 0 |
+
+**What we learned:**
+1. **B1 integrated is as good as B2 and 9 ms faster.**
+   - Live IoU 0.819 vs 0.814, F1 0.901 vs 0.897, 15 more routes found and 17 fewer no-path frames.
+   - Precision is slightly lower (0.944 vs 0.957).
+   - The SegFormer step drops from 29.7 to 21.5 ms, and frames over 100 ms fall from 4.3% to 1.8%.
+   - The accuracy gap (0.005 IoU) is inside the run-to-run spread seen on repeat runs (~0.01). So treat B1 as **equal in accuracy, faster**, not better.
+2. **B0 does not suit the 0.8 cutoff.**
+   - Its own mask is the best of all (0.808 front end only), but after the cutoff only 0.679 is left.
+   - B0 is less confident, so the cutoff tuned on B2 throws away much of its correct sidewalk. YOLOE wins only part of it back (live 0.770).
+   - If B0 is ever wanted inside my model, its cutoff needs re-tuning (e.g. 0.5–0.7).
+3. **B0 alone is very fast but less precise.**
+   - 26 ms per frame, with no YOLOE.
+   - Live IoU 0.797, but precision 0.906 against 0.957: more non-sidewalk is marked walkable.
+   - It sends the colour check twice the work (973 objects vs 461).
+   - It also finds fewer routes (390) and more no-path frames (147).
+   - My model's cutoff and YOLOE stages are what buy the precision.
+4. **The out-of-the-box B0 latency of Dec 6 (62 ms) was mostly preprocessing.** That run went through the Hugging Face processor in fp32. Through my model's own 512×512 input path in fp16, B0 runs the whole pipeline in 26 ms. Its accuracy is about the same: 0.797 here vs 0.800 then.
+5. **B2 reproduced its earlier results:** 0.814 / 73 ms here, 0.812 / 74 ms in the comparison run.
+
+**Decision (user's review of the overlay, December 6): keep B2.**
+- **B2 is the most accurate on what matters.** Many things look like sidewalk, such as light-coloured tree trunks and other pale surfaces near the walkway. B2 correctly does not classify them as sidewalk, while **B1 does**.
+- **Those are exactly the mistakes that matter.** They put walkable ground on obstacles.
+- **They barely move the pixel scores:** IoU and precision are within ~0.01.
+- **B1's live IoU edge is not the deciding factor.** It is within run-to-run noise (~0.01) on in-sample frames. It is consistent with B1 marking more ground walkable, including some it should not; its precision is lower, 0.944 vs 0.957.
+- **The pixel metrics alone pointed at B1** (same IoU, 9 ms faster). The visual review of false sidewalk on sidewalk-like objects overruled them.
+- For future model comparisons, look at the overlay for false sidewalk on obstacles, not only IoU.
+- **B1's 9 ms saving is not worth these errors.** B2 already meets the target on average: 73 ms mean, with 4.3% of frames over 100 ms.
+
+**Overlay:** `runs/model_comparison/walkA_frames1-600_10fps/segformer_b2_vs_b0_vs_b1_technical/segformer_b2_vs_b0_vs_b1_technical__walkA_frames1-600_10fps.mp4`.
+- 2×2 technical panels, 1920×1174 at 10 FPS: my model, B0 alone, B0 integrated, B1 integrated.
+- Each panel holds the last frame it processed and shows every overlay class: focus kept, YOLOE added and cut, SegFormer sidewalk outside the focus area, holes, Sobel and colour rejections, labelled outline, tracked boxes, route.
+- Per-configuration runs (summary, per-frame CSV, own overlay) are in the same folder, with `comparison.md` and `run.log`.
+

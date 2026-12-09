@@ -4,6 +4,8 @@ Runs the default pipeline (SegFormer, YOLOE + memory, Sobel, colour, tracking, n
 live clock, no dropped frames), and writes one CSV row per frame: every stage time, the labelled road and sidewalk
 share, focus-area size, YOLOE instances and added pixels, flagged share, tracks, confirmed obstacles, and whether
 navigation dropped the side-of-street flag. Used for Test Results/Speed and Memory Size Test Summary.md.
+This is the scene-feature study; for timing alone, simulate_sidewalk.py --back-to-back gives the same compute-bound
+run with the full live_replay metrics (latency percentiles, stage CPU vs wall, memory, hardware profile).
 
   python3 "Evaluation and Overlays/eval_frame_cost.py" runs/frame_cost/per_frame_cost.csv
 """
@@ -28,6 +30,9 @@ def label_frac(path, W=960, H=540):
             cv2.fillPoly(m[k], [p], 1)
     return {k: float(v.mean()) for k, v in m.items()}
 
+import bench_env
+bench_env.setup(allow_unplugged="--allow-unplugged" in sys.argv)  # fixed machine settings (back to back: no idle)
+sys.argv = [a for a in sys.argv if a != "--allow-unplugged"]
 nav = ss.SidewalkNavigator(None, SobelTexture(), ColorDifference(), FeatureTracker(), side="right",
                            yoloe=YoloeExpand(memory=yoloe_memory.EmbeddingMemory()))
 rows = []

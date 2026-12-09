@@ -4,7 +4,8 @@ grows by every match, except inside confirmed obstacle boxes.
 Runs right after segmentation in sidewalk_system.SidewalkNavigator.process; the checks, tracking and navigation all run
 on the expanded focus area:
   1. Prompt box (inscribed_box): the largest rectangle lying entirely inside the focus area, so the prompt holds only
-     pixels SegFormer is confident are sidewalk. None when the focus area is empty or too thin.
+     pixels SegFormer is confident are sidewalk. None when the focus area is empty or too thin. Found with a
+     vectorised maximal-rectangle search on 4-px cells (~1 ms).
   2. One YOLOE pass (YoloeVP.run): the box is class 0. The stored embeddings (yoloe_memory.py) are appended as classes
      1..K inside the head (get_vpe is wrapped for the call), so the memory costs no extra backbone pass. Instances at or
      above CONF are kept; each location goes to its best-scoring class.
@@ -132,7 +133,9 @@ class YoloeVP:
 
 class YoloeExpand:
     def __init__(self, weights=WEIGHTS, device=None, conf=CONF, cut=cfg.YOLOE_CUT_ENABLED, imgsz=IMGSZ, fp16=FP16, memory=None,
-                 veto_prob=VETO_PROB):
+                 veto_prob=VETO_PROB, gate=cfg.YOLOE_GATE, gate_rule=cfg.YOLOE_GATE_RULE,
+                 gate_min_room=cfg.YOLOE_GATE_MIN_ROOM, gate_hold=cfg.YOLOE_GATE_HOLD, gate_jump_m=cfg.YOLOE_GATE_JUMP_M,
+                 crop_top=cfg.YOLOE_CROP_TOP):
         self.vp = YoloeVP(device, weights, imgsz, fp16)
         self.device = self.vp.device
         self.weights = weights
@@ -140,6 +143,50 @@ class YoloeExpand:
         self.cut = cut  # remove YOLOE pixels inside confirmed obstacle boxes (SidewalkNavigator.process)
         self.memory = memory  # optional yoloe_memory.EmbeddingMemory: past prompt embeddings scored with the current one
         self.veto_prob = veto_prob  # SidewalkNavigator.veto_mask threshold: YOLOE may not add pixels above it
+        self.gate = gate  # cfg.YOLOE_GATE: "off" (every frame), "retry" or "previous" (SidewalkNavigator.process)
+        self.gate_rule, self.gate_min_room = gate_rule, gate_min_room  # what triggers it (navigation.gate_trigger)
+        self.gate_hold, self.gate_jump_m = gate_hold, gate_jump_m
+        self.crop_top = crop_top  # run only below this share of the frame height (None: whole frame)
+        self.reset_gate()
+
+    def reset_gate(self):
+        self.gate_next = True  # "previous" gate: run YOLOE on the next frame (the first frame of a session runs it)
+        self.hold_left = 0  # "retry" gate: frames YOLOE still runs directly after a trigger
+        self.last_lateral = None  # lateral offset of the last route shown
+
+    def skip(self, focus, tick=True):
+        """expand()'s output for a frame the gate left YOLOE off: the focus area unchanged, nothing added. The memory's
+        frame counter still advances, so stored embeddings keep their camera-frame ages."""
+        if tick and self.memory is not None:
+            self.memory.tick()
+        z = np.zeros_like(focus)
+        return {"focus": focus, "segformer_focus": focus, "yoloe_mask": z, "yoloe_memory_mask": z, "yoloe_own_mask": z,
+                "yoloe_vetoed": z, "yoloe_box": None, "yoloe_conf": [], "yoloe_cls": [], "yoloe_ran": False,
+                "yoloe_parts_ms": {"box": 0.0, "pass": 0.0, "merge": 0.0}}
+
+    def _run(self, frame, box, bank):
+        """YoloeVP.run on the whole frame, or (crop_top) on the rows below crop_top * height: the prompt box is clipped
+        to them and the masks are pasted back at full size (empty above)."""
+        extra = bank if len(bank) else None
+        if not self.crop_top:
+            r = self.vp.run(frame, None if box is None else [box], conf=self.conf, extra=extra)
+            r["prompted"] = box is not None
+            return r
+        h = frame.shape[0]
+        y0 = int(round(self.crop_top * h))
+        if box is not None:
+            box = [box[0], max(box[1], y0) - y0, box[2], box[3] - y0]
+            if box[3] <= box[1]:
+                box = None  # the box lies above the crop
+        if box is None and extra is None:
+            return {"masks": np.zeros((0, h, frame.shape[1]), bool), "conf": np.zeros(0), "cls": np.zeros(0, int),
+                    "embedding": None, "ms": 0.0, "prompted": False}
+        r = self.vp.run(np.ascontiguousarray(frame[y0:]), None if box is None else [box], conf=self.conf, extra=extra)
+        full = np.zeros((len(r["masks"]), h, frame.shape[1]), bool)
+        full[:, y0:] = r["masks"]
+        r["masks"] = full
+        r["prompted"] = box is not None
+        return r
 
     def expand(self, frame, focus, veto=None):
         """frame: BGR image; focus: the SegFormer focus area; veto: pixels YOLOE may not add
@@ -149,20 +196,26 @@ class YoloeExpand:
         focus area ("yoloe_vetoed"), the prompt box, the kept instances' confidences and classes, "yoloe_ran" (False when
         YOLOE did not run: no box and an empty memory), and with the memory "yoloe_bank" (each stored embedding: source
         frame, cosine to the current one, pixels added), "yoloe_embedding" and "yoloe_memory_event" (what
-        EmbeddingMemory.update did with this frame's embedding)."""
+        EmbeddingMemory.update did with this frame's embedding). "yoloe_parts_ms" splits the stage's time: box (prompt-box
+        search, CPU), pass (the YOLOE network and its mask postprocess, mostly GPU, plus the copy to the CPU) and merge
+        (per-class unions, veto and memory update, CPU)."""
+        t0 = time.perf_counter()
         box = inscribed_box(focus)
+        t_box = time.perf_counter()
         out = {"focus": focus, "segformer_focus": focus, "yoloe_mask": np.zeros_like(focus),
                "yoloe_memory_mask": np.zeros_like(focus), "yoloe_box": box, "yoloe_conf": [], "yoloe_cls": [],
-               "yoloe_ran": False}
+               "yoloe_ran": False, "yoloe_parts_ms": {"box": round(1000 * (t_box - t0), 2), "pass": 0.0, "merge": 0.0}}
         mem = self.memory
         if mem is not None:
             mem.tick()
         bank = mem.matrix() if mem is not None else np.zeros((0, EMBED_DIM), np.float32)
         if box is None and not len(bank):
             return out
-        r = self.vp.run(frame, None if box is None else [box], conf=self.conf, extra=bank if len(bank) else None)
+        t_pass = time.perf_counter()
+        r = self._run(frame, box, bank)
+        t_merge = time.perf_counter()
         # instance classes: 0 = this frame's box, k >= 1 = stored embedding k - 1 (no class 0 without a box)
-        cls, masks = (r["cls"] if box is not None else r["cls"] + 1), r["masks"]
+        cls, masks = (r["cls"] if r["prompted"] else r["cls"] + 1), r["masks"]
         own = masks[cls == 0].any(0) if (cls == 0).any() else np.zeros_like(focus)
         slot = {k - 1: masks[cls == k].any(0) for k in np.unique(cls) if k >= 1}
         raw = own.copy()
@@ -193,6 +246,8 @@ class YoloeExpand:
             box_frac = 0 if box is None else (box[2] - box[0] + 1) * (box[3] - box[1] + 1) / (h * w)
             out["yoloe_embedding"] = cur
             out["yoloe_memory_event"] = mem.update(cur, box_frac, bool((cls == 0).any()))
+        out["yoloe_parts_ms"].update({"pass": round(1000 * (t_merge - t_pass), 2),
+                                      "merge": round(1000 * (time.perf_counter() - t_merge), 2)})
         return out
 
 
@@ -214,23 +269,33 @@ def confirmed_box_mask(tracks, shape):
 def inscribed_box(mask, step=BOX_STEP):
     """[x1, y1, x2, y2] of the largest-area axis-aligned rectangle lying entirely inside a boolean mask (holes
     included as outside), or None when the mask is empty. Searched on step x step cells that are wholly inside the
-    mask, so the rectangle is always inside it and at most step - 1 pixels short of the exact one on each side."""
+    mask, so the rectangle is always inside it and at most step - 1 pixels short of the exact one on each side.
+
+    Row-by-row maximal-rectangle method, vectorised over columns (~0.9 ms; the earlier per-column Python stack took
+    ~7.6 ms): per column, height = "in" cells stacked upward ending at this row, and left / right = the widest span a
+    rectangle of that height through the column can reach, narrowed by the rows above. The largest area is exact;
+    when several rectangles share it, the first row (then leftmost column) to reach it wins, which can differ from the
+    stack version (13 of 600 walk A frames, same box size)."""
     h, w = mask.shape
     hc, wc = h // step, w // step
     cells = mask[: hc * step, : wc * step].reshape(hc, step, wc, step).all(axis=(1, 3))
+    idx = np.arange(wc)
+    height, left, right = np.zeros(wc, int), np.zeros(wc, int), np.full(wc, wc)
     best, rect = 0, None
-    heights = np.zeros(wc + 1, int)  # trailing 0 flushes the stack at each row's end
     for r in range(hc):
-        heights[:wc] = np.where(cells[r], heights[:wc] + 1, 0)
-        stack = []
-        for c in range(wc + 1):
-            start = c
-            while stack and stack[-1][1] >= heights[c]:
-                s0, hh = stack.pop()
-                if hh * (c - s0) > best:
-                    best, rect = hh * (c - s0), (s0, r - hh + 1, c - 1, r)
-                start = s0
-            stack.append((start, heights[c]))
+        row = cells[r]
+        if not row.any():
+            height[:], left[:], right[:] = 0, 0, wc
+            continue
+        height = np.where(row, height + 1, 0)
+        run_left = np.maximum.accumulate(np.where(row, 0, idx + 1))  # first column of each run of "in" cells
+        run_right = np.minimum.accumulate(np.where(row, wc, idx)[::-1])[::-1]  # one past its last column
+        left = np.where(row, np.maximum(left, run_left), 0)
+        right = np.where(row, np.minimum(right, run_right), wc)
+        area = (right - left) * height
+        c = int(np.argmax(area))
+        if area[c] > best:
+            best, rect = int(area[c]), (int(left[c]), r - int(height[c]) + 1, int(right[c]) - 1, r)
     if rect is None:
         return None
     c1, r1, c2, r2 = rect
